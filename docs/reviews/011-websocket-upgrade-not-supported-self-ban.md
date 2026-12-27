@@ -1,6 +1,6 @@
 ---
 status: open
-last_updated: 2026-10-29
+last_updated: 2026-12-27
 reviewed_code:
   - src/proxy/handler.rs
   - src/server.rs
@@ -259,3 +259,37 @@ measured after rollout.
 - [Review #009](009-fix-never-deployed-and-streaming-body-bug.md) — streaming-body bug family; the 100 MiB body cap must not apply to spliced upgrade streams
 - dev1 docs — `/workspace/system/dev1/fail2ban.md` (2026-10-29 incident note + filter backup path), `dev1/gitea.md`
 - RFC 7230 §6.1 (Connection/Upgrade hop-by-hop), RFC 8441 (Bootstrapping WebSockets with HTTP/2)
+
+---
+
+## Addendum — 2026-12-27 verification pass (no code change yet)
+
+HEAD was re-audited against the current tree ahead of decomposing this work.
+All citations above remain accurate except one line-drift: C1's
+`build_upstream_request` now sits at `src/proxy/handler.rs:218-256`, with the
+header-copy loop at handler.rs:247-249 and Host rewrite at handler.rs:251-253
+(lines 206-216 now hold `build_upstream_uri`).
+
+**Material correction to C1's premise**: the review says the forward path
+copies "all client headers (`Connection`, `Upgrade` included)". In reality
+`remove_hop_by_hop` runs first (`src/proxy/handler.rs:60`,
+`src/proxy/headers.rs:4-13`) and strips `connection`, `upgrade`,
+`keep-alive`, `transfer-encoding`, `te`, `trailers`, `proxy-auth*` — so
+upgrade headers are deliberately stripped, not merely lost to hyper hop-by-hop
+handling. End behavior is unchanged (upstream sees no Upgrade; Gitea answers
+426/405), but any fix must not assume `Connection`/`Upgrade` survive into
+`req.headers()` at the axum/handler layer. This strengthens the case for
+**Option B**: the raw wire bytes on the accept path (pre-hyper, pre-router)
+still contain the intact upgrade head, and that is where the splice should
+read them.
+
+Additional facts gathered for the future fix (verified this pass): the
+connection semaphore permit is acquired per-TCP-connection in the accept loop
+and held for the connection task's lifetime (`src/server.rs:404-415`), and
+`drain_in_flight` is already timeout-bounded (`src/server.rs:527-541`) — so
+long-lived upgraded streams would exhaust the shutdown grace period rather
+than hang it (W2's concern is bounded, but every restart would hit the
+timeout path unless upgraded streams get their own drain policy). Body-limit
+(`src/proxy/body_limit.rs`) is wired only into the axum router
+(`src/proxy/mod.rs:26-34`), so a pre-router splice bypasses the 100 MiB cap
+naturally, satisfying the C1 constraint with no special-casing.
