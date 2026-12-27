@@ -431,7 +431,7 @@ pub async fn serve_https_listener(
                             return;
                         }
                         Err(AcceptTlsError::Handshake(e)) => {
-                            warn!(error = %e, "TLS handshake failed");
+                            warn!(error = %e, remote_addr = %remote_addr, "TLS handshake failed");
                             return;
                         }
                     };

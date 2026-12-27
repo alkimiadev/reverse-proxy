@@ -179,3 +179,11 @@ These are in StaticConfig — require a full process restart.
 
 Set `upstream_connect_timeout_secs` and `upstream_request_timeout_secs` on a
 site definition. Defaults are 5s connect, 60s request.
+## Git Workflow
+
+- Each LLM has its own account on the self-hosted git instance; commits are
+  attributed per account and mistakes are cheap.
+- Commit and push when reasonable — do not leave substantive work
+  uncommitted. Small follow-up fixes for a flawed commit are fine (or amend
+  your own just-pushed commit if history allows).
+- Never commit secrets or credentials files.
