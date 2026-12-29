@@ -6,6 +6,7 @@ use rustls::ServerConfig;
 use tracing::info;
 
 use super::acme::{spawn_acme_state, AcmeTlsConfig};
+use super::cert_health::TlsCertHealth;
 use super::config::crypto_provider;
 use crate::config::static_config::TlsConfig;
 use crate::shutdown::GracefulShutdown;
@@ -15,8 +16,13 @@ const ACME_TLS_ALPN_01: &[u8] = b"acme-tls/1";
 fn build_acme_server_config(
     resolver: Arc<rustls_acme::ResolvesServerCertAcme>,
     max_served_chain_certs: usize,
+    cert_health: Arc<TlsCertHealth>,
 ) -> Result<Arc<ServerConfig>> {
-    let trimmed_resolver = super::chain::ChainTrimmingCertResolver::new(resolver, max_served_chain_certs);
+    let trimmed_resolver = super::chain::ChainTrimmingCertResolver::with_cert_health(
+        resolver,
+        max_served_chain_certs,
+        Some(cert_health),
+    );
     let provider = crypto_provider();
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS12, &TLS13])
@@ -41,7 +47,11 @@ pub enum TlsMode {
     },
 }
 
-pub fn setup_tls(tls_config: &TlsConfig, shutdown: Arc<GracefulShutdown>) -> Result<TlsMode> {
+pub fn setup_tls(
+    tls_config: &TlsConfig,
+    shutdown: Arc<GracefulShutdown>,
+    cert_health: Arc<TlsCertHealth>,
+) -> Result<TlsMode> {
     match tls_config.mode.as_str() {
         "manual" => {
             if tls_config.cert_path.is_empty() {
@@ -54,6 +64,7 @@ pub fn setup_tls(tls_config: &TlsConfig, shutdown: Arc<GracefulShutdown>) -> Res
                 &tls_config.cert_path,
                 &tls_config.key_path,
                 tls_config.max_served_chain_certs,
+                &cert_health,
             )?;
             Ok(TlsMode::Manual(Arc::new(config)))
         }
@@ -74,9 +85,18 @@ pub fn setup_tls(tls_config: &TlsConfig, shutdown: Arc<GracefulShutdown>) -> Res
 
             let super::acme::AcmeTlsSetup { resolver, state } = acme_tls_config.setup()?;
 
-            let default_config = build_acme_server_config(resolver.clone(), tls_config.max_served_chain_certs)?;
+            let default_config = build_acme_server_config(
+                resolver.clone(),
+                tls_config.max_served_chain_certs,
+                cert_health.clone(),
+            )?;
 
-            spawn_acme_state(state, tls_config.acme_domains.clone(), shutdown);
+            spawn_acme_state(
+                state,
+                tls_config.acme_domains.clone(),
+                cert_health,
+                shutdown,
+            );
 
             info!(
                 domains = ?tls_config.acme_domains,
@@ -117,7 +137,7 @@ mod tests {
     #[test]
     fn test_build_acme_server_config() {
         let resolver = make_test_resolver();
-        let config = build_acme_server_config(resolver, 3);
+        let config = build_acme_server_config(resolver, 3, Arc::new(TlsCertHealth::new()));
         assert!(config.is_ok());
 
         let config = config.unwrap();
@@ -139,7 +159,7 @@ mod tests {
             key_path: "/some/key.pem".to_string(),
         };
         let shutdown = Arc::new(GracefulShutdown::new(30));
-        let result = setup_tls(&tls_config, shutdown);
+        let result = setup_tls(&tls_config, shutdown, Arc::new(TlsCertHealth::new()));
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("cert_path"));
@@ -158,7 +178,7 @@ mod tests {
             key_path: String::new(),
         };
         let shutdown = Arc::new(GracefulShutdown::new(30));
-        let result = setup_tls(&tls_config, shutdown);
+        let result = setup_tls(&tls_config, shutdown, Arc::new(TlsCertHealth::new()));
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("key_path"));
@@ -177,7 +197,7 @@ mod tests {
             key_path: String::new(),
         };
         let shutdown = Arc::new(GracefulShutdown::new(30));
-        let result = setup_tls(&tls_config, shutdown);
+        let result = setup_tls(&tls_config, shutdown, Arc::new(TlsCertHealth::new()));
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("acme_domains"));
@@ -196,7 +216,7 @@ mod tests {
             key_path: String::new(),
         };
         let shutdown = Arc::new(GracefulShutdown::new(30));
-        let result = setup_tls(&tls_config, shutdown);
+        let result = setup_tls(&tls_config, shutdown, Arc::new(TlsCertHealth::new()));
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("acme_cache_dir"));
@@ -215,7 +235,7 @@ mod tests {
             key_path: String::new(),
         };
         let shutdown = Arc::new(GracefulShutdown::new(30));
-        let result = setup_tls(&tls_config, shutdown);
+        let result = setup_tls(&tls_config, shutdown, Arc::new(TlsCertHealth::new()));
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("unknown TLS mode"));

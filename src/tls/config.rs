@@ -9,6 +9,7 @@ use rustls::version::{TLS12, TLS13};
 use rustls::ServerConfig;
 use rustls::SupportedCipherSuite;
 
+use super::cert_health::TlsCertHealth;
 use super::chain::{check_leaf_expiry, trim_served_chain, validate_manual_bundle};
 static RESTRICTED_CIPHER_SUITES: &[SupportedCipherSuite] = &[
     cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
@@ -52,10 +53,12 @@ pub fn build_manual_server_config(
     cert_path: &str,
     key_path: &str,
     max_served_chain_certs: usize,
+    cert_health: &TlsCertHealth,
 ) -> Result<ServerConfig> {
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
 
+    cert_health.record_leaf_expiry(&certs);
     build_server_config(certs, key, max_served_chain_certs)
 }
 
@@ -169,6 +172,7 @@ mod tests {
             cert_path.to_str().unwrap(),
             key_path.to_str().unwrap(),
             DEFAULT_MAX_SERVED_CHAIN_CERTS,
+            &TlsCertHealth::new(),
         )
         .unwrap();
         assert!(!config.ignore_client_order);

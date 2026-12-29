@@ -2364,6 +2364,9 @@ mod hsts_tests {
             config_path: dir.path().join("config.toml").to_string_lossy().to_string(),
             start_time: std::time::Instant::now(),
             key_hash: key_hash_arc.clone(),
+            cert_health: Arc::new(
+                reverse_proxy::tls::cert_health::TlsCertHealth::new(),
+            ),
         });
 
         let (addr, handle) = reverse_proxy::health::start_health_check_listener(
@@ -2384,6 +2387,76 @@ mod hsts_tests {
 
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert!(resp.headers().get(HSTS_HEADER).is_none());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_status_reports_cert_expiry_and_acme_fields() {
+        use reverse_proxy::admin::auth::load_admin_key;
+        use reverse_proxy::tls::cert_health::TlsCertHealth;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("admin-key");
+        std::fs::write(&key_path, "cert-status-key").unwrap();
+        let key_hash = load_admin_key(key_path.to_str().unwrap()).unwrap().unwrap();
+        let key_hash_arc = Arc::new(ArcSwap::from_pointee(key_hash));
+
+        let config_arc = Arc::new(ArcSwap::from_pointee(
+            reverse_proxy::config::test_fixtures::test_dynamic_config(),
+        ));
+        let static_config = reverse_proxy::config::test_fixtures::test_static_config();
+        let reload_handle = Arc::new(reverse_proxy::config::ConfigReloadHandle::new(
+            config_arc,
+            static_config,
+            false,
+        ));
+
+        let cert_health = Arc::new(TlsCertHealth::new());
+        let expiry_secs = 1_900_000_000;
+        cert_health.set_leaf_not_after(Some(expiry_secs));
+        cert_health.set_renewal_active(true);
+        cert_health.record_acme_event("deployed_new_cert");
+        cert_health.record_acme_error("order");
+
+        let admin_state = Arc::new(reverse_proxy::admin::handler::AdminState {
+            reload_handle,
+            config_path: dir.path().join("config.toml").to_string_lossy().to_string(),
+            start_time: std::time::Instant::now(),
+            key_hash: key_hash_arc.clone(),
+            cert_health,
+        });
+
+        let (addr, handle) = reverse_proxy::health::start_health_check_listener(
+            0,
+            Some(admin_state),
+            Some(key_hash_arc),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/admin/status", addr.port()))
+            .header("Authorization", "Bearer cert-status-key")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        let expected_days =
+            (1_900_000_000 - std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64)
+                / 86_400;
+        assert_eq!(body["days_to_expiry"], expected_days);
+        assert_eq!(body["renewal_active"], true);
+        assert_eq!(body["last_acme_event"]["kind"], "deployed_new_cert");
+        assert!(body["last_acme_event"]["timestamp_secs"].is_number());
+        assert_eq!(body["last_acme_error"]["kind"], "order");
+        assert!(body["last_acme_error"]["timestamp_secs"].is_number());
 
         handle.abort();
     }

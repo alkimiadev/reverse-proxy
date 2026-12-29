@@ -65,7 +65,26 @@ mod tests {
     use super::*;
     use std::time::Instant;
     use crate::admin::auth::load_admin_key;
-    use crate::config::{ConfigReloadHandle, test_fixtures};
+    use crate::config::{test_fixtures, ConfigReloadHandle};
+    use crate::tls::cert_health::TlsCertHealth;
+
+    fn build_admin_state(
+        dir: &tempfile::TempDir,
+        key_hash_arc: Arc<ArcSwap<[u8; 32]>>,
+        cert_health: Arc<TlsCertHealth>,
+    ) -> Arc<AdminState> {
+        let config_arc = Arc::new(ArcSwap::from_pointee(test_fixtures::test_dynamic_config()));
+        let static_config = test_fixtures::test_static_config();
+        let reload_handle = Arc::new(ConfigReloadHandle::new(config_arc, static_config, false));
+
+        Arc::new(AdminState {
+            reload_handle,
+            config_path: dir.path().join("config.toml").to_string_lossy().to_string(),
+            start_time: Instant::now(),
+            key_hash: key_hash_arc.clone(),
+            cert_health,
+        })
+    }
 
     async fn start_test_listener_with_admin(
         key_content: &str,
@@ -80,24 +99,36 @@ mod tests {
 
         let key_hash_arc = Arc::new(ArcSwap::from_pointee(key_hash));
 
-        let config_arc = Arc::new(ArcSwap::from_pointee(
-            test_fixtures::test_dynamic_config(),
-        ));
-        let static_config = test_fixtures::test_static_config();
-        let reload_handle = Arc::new(ConfigReloadHandle::new(config_arc, static_config, false));
-
-        let admin_state = Arc::new(AdminState {
-            reload_handle,
-            config_path: dir.path().join("config.toml").to_string_lossy().to_string(),
-            start_time: Instant::now(),
-            key_hash: key_hash_arc.clone(),
-        });
+        let admin_state = build_admin_state(&dir, key_hash_arc.clone(), Arc::new(TlsCertHealth::new()));
 
         let (addr, handle) = start_health_check_listener(0, Some(admin_state), Some(key_hash_arc.clone()))
             .await
             .unwrap();
 
         (addr, key_hash_arc, handle)
+    }
+
+    async fn start_test_listener_with_cert_health(
+        key_content: &str,
+        cert_health: Arc<TlsCertHealth>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>) {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("admin-key");
+        std::fs::write(&key_path, key_content).unwrap();
+
+        let key_hash = load_admin_key(key_path.to_str().unwrap())
+            .unwrap()
+            .unwrap();
+
+        let key_hash_arc = Arc::new(ArcSwap::from_pointee(key_hash));
+
+        let admin_state = build_admin_state(&dir, key_hash_arc.clone(), cert_health);
+
+        let (addr, handle) = start_health_check_listener(0, Some(admin_state), Some(key_hash_arc.clone()))
+            .await
+            .unwrap();
+
+        (addr, handle)
     }
 
     #[tokio::test]
@@ -165,18 +196,7 @@ upstream = "127.0.0.1:8080"
         let key_hash = load_admin_key(key_path.to_str().unwrap()).unwrap().unwrap();
         let key_hash_arc = Arc::new(ArcSwap::from_pointee(key_hash));
 
-        let config_arc = Arc::new(ArcSwap::from_pointee(
-            test_fixtures::test_dynamic_config(),
-        ));
-        let static_config = test_fixtures::test_static_config();
-        let reload_handle = Arc::new(ConfigReloadHandle::new(config_arc, static_config, false));
-
-        let admin_state = Arc::new(AdminState {
-            reload_handle,
-            config_path: config_path.to_string_lossy().to_string(),
-            start_time: Instant::now(),
-            key_hash: key_hash_arc.clone(),
-        });
+        let admin_state = build_admin_state(&dir, key_hash_arc.clone(), Arc::new(TlsCertHealth::new()));
 
         let (addr, handle) = start_health_check_listener(0, Some(admin_state), Some(key_hash_arc.clone()))
             .await
@@ -371,6 +391,72 @@ upstream = "127.0.0.1:8080"
 
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
         assert!(resp.headers().get("strict-transport-security").is_none());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_admin_status_reports_cert_expiry_and_acme_fields() {
+        use crate::tls::der;
+        let cert_health = Arc::new(TlsCertHealth::new());
+        let mut params =
+            rcgen::CertificateParams::new(vec!["test.local".to_string()]).unwrap();
+        params.not_after = rcgen::date_time_ymd(2090, 6, 15);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        cert_health.record_leaf_expiry(&[cert.der().clone()]);
+        cert_health.set_renewal_active(true);
+        cert_health.record_acme_event("deployed_new_cert");
+
+        let (addr, handle) =
+            start_test_listener_with_cert_health("cert-status-key", cert_health).await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/admin/status", addr.port()))
+            .header("Authorization", "Bearer cert-status-key")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+        let expected_days = (3_801_168_000 - der::now_unix()) / 86_400;
+        assert_eq!(body["days_to_expiry"], expected_days);
+        assert_eq!(body["renewal_active"], true);
+        assert_eq!(body["last_acme_event"]["kind"], "deployed_new_cert");
+        assert!(body["last_acme_event"]["timestamp_secs"].is_number());
+        assert!(body["last_acme_error"].is_null());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_admin_status_cert_fields_degrade_when_no_cert_observed() {
+        let (addr, handle) = start_test_listener_with_cert_health(
+            "cert-degrade-key",
+            Arc::new(TlsCertHealth::new()),
+        )
+        .await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/admin/status", addr.port()))
+            .header("Authorization", "Bearer cert-degrade-key")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["status"], "ok");
+        assert!(body["uptime_secs"].is_number());
+        assert!(body["sites"].is_number());
+        assert!(body["days_to_expiry"].is_null());
+        assert!(body["last_acme_event"].is_null());
+        assert!(body["last_acme_error"].is_null());
+        assert_eq!(body["renewal_active"], false);
 
         handle.abort();
     }
