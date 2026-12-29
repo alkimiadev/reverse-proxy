@@ -182,9 +182,14 @@ upstream `101` response is relayed verbatim (minus the `server` header) and
 the connection is spliced bidirectionally — spliced bytes are exempt from the
 body limit, `upstream_request_timeout_secs`, and the idle watchdog, and are
 released together with their connection-semaphore permit when either end
-drops. A non-101 upstream answer (426, 405, …) is forwarded as an ordinary
-proxied response. Still-refused shapes: plain h1 `CONNECT` → `405` and h2
-extended CONNECT → `501` (built by `refuse_upgrade()`, plus a coalesced WARN
+drops. An h2 extended CONNECT carrying `:protocol: websocket` (RFC 8441 — the
+form browsers use for `wss://` on an h2 connection) is served through the
+same claim path: it is translated to an RFC 6455 h1 handshake upstream,
+answered with a bare `200` (the RFC 8441 success response), and spliced with
+the identical machinery. A non-101 upstream answer (426, 405, …) is forwarded
+as an ordinary proxied response. Still-refused shapes: plain h1 `CONNECT` →
+`405` and h2 extended CONNECT with a `:protocol` other than `websocket` →
+`501` (built by `refuse_upgrade()`, plus a coalesced WARN
 `UPGRADE_REFUSED`, one per host+path per minute, alongside the usual
 per-request REQUEST log line); those headers are attached without an `Allow`
 header (the proxy forwards arbitrary methods).

@@ -19,10 +19,6 @@ pub enum UpgradeHandshake {
 }
 
 impl UpgradeHandshake {
-    pub fn is_101(&self) -> bool {
-        matches!(self, UpgradeHandshake::Switched { .. })
-    }
-
     pub fn upstream_status(&self) -> Option<u16> {
         match self {
             UpgradeHandshake::Switched { .. } => Some(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
