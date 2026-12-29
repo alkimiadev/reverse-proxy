@@ -85,6 +85,28 @@ pub struct SiteConfig {
     pub upstream_request_timeout_secs: u64,
     #[serde(default)]
     pub enable_websockets: bool,
+    #[serde(default)]
+    pub hsts_max_age_secs: u64,
+    #[serde(default)]
+    pub hsts_include_subdomains: bool,
+    #[serde(default)]
+    pub hsts_preload: bool,
+}
+
+impl Default for SiteConfig {
+    fn default() -> Self {
+        Self {
+            host: String::new(),
+            upstream: String::new(),
+            upstream_scheme: default_upstream_scheme(),
+            upstream_connect_timeout_secs: default_connect_timeout(),
+            upstream_request_timeout_secs: default_request_timeout(),
+            enable_websockets: false,
+            hsts_max_age_secs: 0,
+            hsts_include_subdomains: false,
+            hsts_preload: false,
+        }
+    }
 }
 
 fn default_upstream_scheme() -> String {
@@ -237,10 +259,7 @@ mod tests {
         new_dynamic.sites.push(SiteConfig {
             host: "new.test".to_string(),
             upstream: "127.0.0.1:9090".to_string(),
-            upstream_scheme: "http".to_string(),
-            upstream_connect_timeout_secs: 5,
-            upstream_request_timeout_secs: 60,
-            enable_websockets: false,
+            ..Default::default()
         });
         let new_dynamic = DynamicConfig::from_sites(
             new_dynamic.sites,
@@ -458,18 +477,12 @@ mod tests {
             SiteConfig {
                 host: "git.example.com".to_string(),
                 upstream: "127.0.0.1:3000".to_string(),
-                upstream_scheme: "http".to_string(),
-                upstream_connect_timeout_secs: 5,
-                upstream_request_timeout_secs: 60,
-                enable_websockets: false,
+                ..Default::default()
             },
             SiteConfig {
                 host: "www.example.com".to_string(),
                 upstream: "127.0.0.1:8080".to_string(),
-                upstream_scheme: "http".to_string(),
-                upstream_connect_timeout_secs: 5,
-                upstream_request_timeout_secs: 60,
-                enable_websockets: false,
+                ..Default::default()
             },
         ];
         let table = build_routing_table(&sites);
@@ -483,10 +496,7 @@ mod tests {
         let sites = vec![SiteConfig {
             host: "My.Site".to_string(),
             upstream: "127.0.0.1:8080".to_string(),
-            upstream_scheme: "http".to_string(),
-            upstream_connect_timeout_secs: 5,
-            upstream_request_timeout_secs: 60,
-            enable_websockets: false,
+            ..Default::default()
         }];
         let config = DynamicConfig::from_sites(
             sites,
@@ -530,5 +540,101 @@ mod tests {
         assert!(result.is_err());
         let err_msg = result.unwrap_err().to_string();
         assert!(err_msg.contains("0.0.0.0"));
+    }
+
+    #[test]
+    fn site_hsts_fields_default_off_when_absent() {
+        let site: SiteConfig = toml::from_str(
+            r#"host = "test.local"
+upstream = "127.0.0.1:8080""#,
+        )
+        .unwrap();
+        assert_eq!(site.hsts_max_age_secs, 0);
+        assert!(!site.hsts_include_subdomains);
+        assert!(!site.hsts_preload);
+        assert_eq!(site.upstream_scheme, "http");
+    }
+
+    #[test]
+    fn site_hsts_fields_deserialize_from_toml() {
+        let site: SiteConfig = toml::from_str(
+            r#"host = "test.local"
+upstream = "127.0.0.1:8080"
+hsts_max_age_secs = 15552000
+hsts_include_subdomains = true
+hsts_preload = true"#,
+        )
+        .unwrap();
+        assert_eq!(site.hsts_max_age_secs, 15552000);
+        assert!(site.hsts_include_subdomains);
+        assert!(site.hsts_preload);
+    }
+
+    #[test]
+    fn site_default_matches_fixture_defaults() {
+        let site = SiteConfig::default();
+        assert_eq!(site.upstream_scheme, "http");
+        assert_eq!(site.upstream_connect_timeout_secs, 5);
+        assert_eq!(site.upstream_request_timeout_secs, 60);
+        assert!(!site.enable_websockets);
+        assert_eq!(site.hsts_max_age_secs, 0);
+        assert!(!site.hsts_include_subdomains);
+        assert!(!site.hsts_preload);
+    }
+
+    #[test]
+    fn reload_applies_hsts_changes_without_restart() {
+        let initial = test_fixtures::test_dynamic_config();
+        let config_arc = Arc::new(ArcSwap::from_pointee(initial.clone()));
+        let handle = ConfigReloadHandle::new(
+            config_arc.clone(),
+            test_fixtures::test_static_config(),
+            false,
+        );
+
+        assert_eq!(config_arc.load().sites[0].hsts_max_age_secs, 0);
+
+        let mut new_dynamic = initial.clone();
+        new_dynamic.sites[0].hsts_max_age_secs = 86400;
+        new_dynamic.sites[0].hsts_include_subdomains = true;
+        let new_dynamic = DynamicConfig::from_sites(
+            new_dynamic.sites,
+            new_dynamic.rate_limit.clone(),
+            new_dynamic.body,
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(handle.reload(test_fixtures::test_static_config(), new_dynamic))
+            .unwrap();
+
+        let loaded = config_arc.load();
+        assert_eq!(loaded.sites[0].hsts_max_age_secs, 86400);
+        assert!(loaded.sites[0].hsts_include_subdomains);
+    }
+
+    #[test]
+    fn reload_rejects_hsts_preload_without_max_age() {
+        let initial = test_fixtures::test_dynamic_config();
+        let config_arc = Arc::new(ArcSwap::from_pointee(initial.clone()));
+        let handle = ConfigReloadHandle::new(
+            config_arc.clone(),
+            test_fixtures::test_static_config(),
+            false,
+        );
+
+        let mut new_dynamic = initial.clone();
+        new_dynamic.sites[0].hsts_preload = true;
+        let new_dynamic = DynamicConfig::from_sites(
+            new_dynamic.sites,
+            new_dynamic.rate_limit.clone(),
+            new_dynamic.body,
+        );
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let result =
+            rt.block_on(handle.reload(test_fixtures::test_static_config(), new_dynamic));
+        assert!(result.is_err());
+        let err_msg = result.unwrap_err().to_string();
+        assert!(err_msg.contains("hsts_preload"), "message: {err_msg}");
     }
 }

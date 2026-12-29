@@ -339,4 +339,39 @@ upstream = "127.0.0.1:8080"
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn test_health_endpoint_emits_no_hsts_header() {
+        let (addr, _, handle) = start_test_listener_with_admin("hsts-probe-key").await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/health", addr.port()))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.headers().get("strict-transport-security").is_none());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_admin_status_emits_no_hsts_header() {
+        let (addr, _, handle) = start_test_listener_with_admin("hsts-probe-key").await;
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/admin/status", addr.port()))
+            .header("Authorization", "Bearer hsts-probe-key")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.headers().get("strict-transport-security").is_none());
+
+        handle.abort();
+    }
 }
