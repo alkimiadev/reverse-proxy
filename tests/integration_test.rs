@@ -618,7 +618,7 @@ fn make_https_test_proxy_state(upstream_addr: &str) -> Arc<reverse_proxy::proxy:
             upstream_addr,
         ))),
         http_client: reverse_proxy::proxy::create_http_client(),
-        https_client: reverse_proxy::proxy::create_https_client(),
+            https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
     })
 }
 
@@ -1148,7 +1148,7 @@ mod idle_timeout_tests {
         let proxy_state = Arc::new(reverse_proxy::proxy::ProxyState {
             config: config_arc.clone(),
             http_client: reverse_proxy::proxy::create_http_client(),
-            https_client: reverse_proxy::proxy::create_https_client(),
+        https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
         });
         let rate_limiter =
             Arc::new(reverse_proxy::rate_limit::RateLimiter::new(config_arc.clone()));
@@ -1221,7 +1221,11 @@ mod idle_timeout_tests {
     fn make_client_tls_config() -> Arc<rustls::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         let _ = roots.add(CertificateDer::from_slice(b"test".to_vec().as_slice()));
-        let config = rustls::ClientConfig::builder()
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoVerifyVerifier))
             .with_no_client_auth();
