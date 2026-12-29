@@ -391,7 +391,13 @@ On SIGTERM or SIGINT, the proxy performs a graceful shutdown:
    (`upgraded_connections`, reported on `/admin/status`) and are **excluded**
    from the generic in-flight drain in step 3: the connection task drops the
    generic in-flight counter when the HTTP serve phase ends and the splice
-   lifetime is accounted only under the splice counter. After the HTTP drain,
+   lifetime is accounted only under the splice counter. (This exclusion is an
+   h1 property: hyper's h1 dispatch future completes at the 101 upgrade. An
+   h2 extended-CONNECT websocket keeps its connection counted under
+   `in_flight_connections` for the whole stream lifetime, because hyper's h2
+   `serve_connection` spans the stream — so the generic drain in step 3 waits
+   up to `shutdown_timeout_secs` for live h2 websockets, then the grace below
+   applies the same way as for h1.) After the HTTP drain,
    the proxy waits up to a short, fixed grace of **5 seconds**
    (`UPGRADED_DRAIN_GRACE_SECS`) for upgraded streams to close naturally.
    This grace is deliberate and independent of `shutdown_timeout_secs`, so a

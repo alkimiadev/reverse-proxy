@@ -1,6 +1,6 @@
 ---
-status: open
-last_updated: 2026-12-27
+status: resolved
+last_updated: 2026-12-29
 reviewed_code:
   - src/proxy/handler.rs
   - src/server.rs
@@ -133,6 +133,24 @@ self-ban-class incidents (see W1). It is not currently an outage vector, but
 the combination with user-side middle-boxes makes it user-impacting in the
 field.
 
+**Update (2026-12-29): fixed (operator Option A).** The dedicated h1 upgrade
+path lives in `src/proxy/upgrade_h1.rs::negotiate_h1_upgrade` (per-upgrade
+`TcpStream`/TLS connect, hyper `conn::http1::handshake` +
+`conn.with_upgrades()`) and is claimed in `claim_h1_upgrade`
+(`src/proxy/handler.rs`). Upgrade intent is detected pre-`remove_hop_by_hop`
+(`src/proxy/upgrade.rs::detect_upgrade_intent`); the request is rebuilt
+through the pooled-client header pipeline (`remove_hop_by_hop`,
+`inject_proxy_headers`) and `reinject_upgrade_headers` deliberately
+re-injects `Connection: Upgrade` + the original `Upgrade` token into the
+dedicated upstream request. All C1 preservation constraints verified in the
+final state: Host rewrite applies to the upgrade path (same
+`build_upstream_request`; asserted on the upstream wire head in tests),
+spliced bytes never flow through the axum body-limit layer (no
+`limit_bytes` interaction), connect/request timeouts bracket only the
+handshake (post-101 splice is exempt), and teardown is bounded (h1 splice is
+excluded from the generic drain + fixed 5s grace `UPGRADED_DRAIN_GRACE_SECS`;
+see the W2 update). Merge `744e653`.
+
 ---
 
 ### C2. HTTP/2 websocket (RFC 8441 / extended CONNECT) is half-wired [new code required]
@@ -160,6 +178,17 @@ Note the interplay with review #007 C1 (now implemented
 long-lived; h2 keep-alive settings must not reap them. Fold this into the
 fix (see W2).
 
+**Update (2026-12-29): fixed — RFC 8441 implemented, no fallback.** The h2
+extended-CONNECT path is a first-class deliverable per the operator's
+2026-12-29 Option A decision: `claim_h2_upgrade` (`src/proxy/handler.rs`)
+claims `CONNECT` requests carrying `:protocol: websocket` (only), translates
+the handshake to an RFC 6455 h1 upstream negotiation, answers with the RFC
+8441 bare `200`, and splices through the exact same
+`copy_bidirectional`/`SpliceTracker` machinery as h1 (merge `0cda41e`;
+verified mechanics write-up in `tasks/proxy/h2-extended-connect-websockets.md`
+Notes; e2e echo test over a real h2-ALPN connection). Non-websocket
+`:protocol` values keep fast 501.
+
 ---
 
 ## Warning Findings
@@ -181,6 +210,13 @@ future deployment procedure; treat any new "garbage method" pattern with the
 same care (add path-based exclusions for endpoints real clients legitimately
 touch).
 
+**Update (2026-12-29): dispositioned (already shipped, retention guarded).**
+The lookahead in `deploy/fail2ban/filter.d/reverse-proxy-badbots.conf` is now
+guarded in-repo by the test `fail2ban_badbots_connect_failregex_keeps_ws_
+path_lookahead` (fix-sequence step 6: kept in place after WS support); it
+must survive in dev1 deployments through the rollout (see the migration
+checklist in `tasks/review/websocket-upgrade.md`).
+
 ### W2. Upgraded connections vs idle/keep-alive timeouts and FD budget [verify during fix]
 
 **Locations**: `src/config/static_config.rs` (`connection_idle_timeout_secs`,
@@ -199,6 +235,25 @@ connection. Two constraints:
   Bump the default budget accounting or track upgraded connections under a
   separate cap.
 
+**Update (2026-12-29): verified in the final state; FD-budget part
+dispositioned with rationale.** Timeouts: after a 101 hyper is out of the
+loop on h1 (splice is a bare `copy_bidirectional`) and a
+`SpliceGuard` holds `IdleState::in_flight > 0`, which provably suppresses the
+idle watchdog (e2e test with 200ms idle timeout exchanging frames across two
+idle windows both for h1 and h2; unit test
+`splice_tracker_keeps_idle_watchdog_blocked`). On h2, hyper's PING
+keep-alive is connection-wide and frame-activity based and cannot reap an
+established quiet extended-CONNECT stream (documented from hyper 1.13.1
+sources in the h2 task Notes; watchdog no-reap asserted). FD budget:
+implemented as accounting, not a cap — every splice still holds its
+`max_connections` semaphore slot for its whole lifetime and additionally
+consumes one dedicated upstream FD (per-splice cost 2), so the all-upgraded
+worst case remains bounded by the existing `max_connections` + FD-budget
+check; the rationale and the decision **not** to add a separate
+`max_upgraded_connections` cap are documented in
+`docs/architecture/operations.md#upgraded-websocket-connection-accounting`
+(merge `eeb9e0a`/`7380a38`, h2 half `0f1bee8`/`0cda41e`).
+
 ### W3. Gitea UI polling loop is per-tab and chatty enough to matter [ops note]
 
 `GET /user/stopwatches`/`/notifications/new` every ~10s per open tab, all the
@@ -208,6 +263,13 @@ non-trivial background load. This is the same order of magnitude as the
 bot-render burn documented in the crawler blocklist work (2026-10-25,
 dev1/firewall.md) and is the strongest argument for C1: websockets replace
 the polling loop entirely.
+
+**Update (2026-12-29): closed by C1/C2 in code.** With `enable_websockets`
+enabled for the site, the upgrade path replaces the polling loop with a live
+socket (both h1 and h2 client connections; the upgrade path was verified
+through the full stack, real TLS listener included). Production confirmation
+(polling-loop disappearance) is a rollout-verification step — see the
+checklist in `tasks/review/websocket-upgrade.md`.
 
 ---
 
@@ -227,6 +289,31 @@ Cover at minimum:
 5. fail2ban filter file test: `CONNECT /-/ws ` never matches; scanner
    CONNECTs still match (mirror the dev1 fail2ban-regex checks)
 
+**Update (2026-12-29): all five delivered** in `tests/integration_test.rs`
+(`ws_upgrade_tests` module, merges `eeb9e0a`/`fc1e77c`) + lib e2e tests in
+`src/server.rs`:
+
+1. `h1_upgrade_echoes_websocket_frames_bidirectionally_through_tls_listener`
+   (tokio-tungstenite echo upstream, real TLS listener, text + binary frames)
+2. `ws_client_teardown_mid_stream_releases_permit_and_in_flight_slot` +
+   `ws_upstream_teardown_mid_stream_releases_permit_and_terminates_client`
+   (both directions, permit + in-flight accounting asserted via
+   `await_idle`)
+3. `ws_upgrade_to_dead_upstream_answers_502_closes_client_and_releases_resources`
+4. exceeded the spec: full RFC 8441 implemented, not a refusal —
+   `h2_extended_connect_websocket_completes_rfc8441_handshake_and_echoes`
+   (WS-over-h2 via tokio-tungstenite on both ends) plus
+   `h2_extended_connect_websocket_to_dead_upstream_resolves_fast_with_502`
+   and `h2_extended_connect_non_websocket_protocol_refused_fast_with_501`
+5. **deviation (recorded)**: delivered as
+   `fail2ban_badbots_connect_failregex_keeps_ws_path_lookahead` — an
+   in-repo file-content guard on the failregex (lookahead present, `client_ip`
+   anchor, `method=(PROPFIND|CONNECT)` anchor) rather than a running
+   `fail2ban-regex` mirror. Behavioral verification against log lines remains
+   the 2026-10-29 dev1 `fail2ban-regex` checks documented in the deploy-side
+   write-up; the in-repo guard prevents silent regression of the filter file
+   itself.
+
 ### S2. Config toggle + log handling for upgrade traffic [config, with C1]
 
 Add `enable_websockets` (default true once C1 lands) so operators can fall
@@ -235,12 +322,32 @@ back to current behavior if a regression ships. While WS is unsupported,
 retry storms of hundreds of lines/min suggest a WARN with coalescing once
 WS support exists, since a working WS makes `CONNECT` noise vanish instead.
 
+**Update (2026-12-29): shipped, with two recorded deviations.**
+- `enable_websockets` is a **per-site** (`SiteConfig`), hot-reloadable field
+  rather than a global flag (websocket passthrough is a per-backend
+  property; follows the ADR-015 per-site timeout pattern, validated on
+  reload via the existing config pipeline). **Default remains `false`**
+  where the review said "default true once C1 lands": the deliberate
+  rollout posture is behavior-identical until the operator flips it per
+  site during the production verification checklist — the flip is a config
+  change applied via the admin reload API, no restart. Documented in
+  `docs/architecture/config.md` (`sites[].enable_websockets`, default
+  table, TOML example).
+- Refusal log handling: upgrade-shaped non-claimable requests log the usual
+  REQUEST line **plus** a coalesced WARN (`prefix = "UPGRADE_REFUSED"`), one
+  per host+path per 60s window (`RefusalWarnCoalescer`, memory-bounded at
+  4096 entries with window-based eviction), instead of a per-request WARN.
+
 ### S3. Observability: count upgraded vs polling sessions [nice to have]
 
 Expose `upgraded_connections` alongside `in_flight_connections`
 ([review #007 S1](007-connection-lifecycle-and-deployment-drift.md) family)
 so the polling-loop share of sessions is visible and the C1 payoff can be
 measured after rollout.
+
+**Update (2026-12-29): shipped.** `upgraded_connections` is on
+`/admin/status` (`src/admin/handler.rs::StatusResponse`, fed from the splice
+`InFlightCounter`); `in_flight_connections` semantics unchanged.
 
 ---
 
@@ -252,6 +359,13 @@ measured after rollout.
 4. Ship image + config (`enable_websockets = true`) — deployment procedure follows the standard one (review #007's migration list applies: admin key, logrotate postrotate/USR1, config fields)
 5. Verify in production: `wss://git.alk.dev/-/ws` completes via browser; Gitea UI stops the 10s polling loop; no `/-/ws` 405s in `/var/log/reverse-proxy/access.log`; fail2ban jails stable over 24h
 6. Keep the 2026-10-29 badbots lookahead in place after WS support (defense in depth against middle-box weirdness)
+
+**Closeout (2026-12-29)**: steps 1–4 and 6 are complete in code (step 1
+landed as Option A per the operator's decomposition decision, not Option B;
+step 3 resolved as "implement RFC 8441"); step 5 is the production
+verification half of the rollout checklist appended to the checkpoint task
+`tasks/review/websocket-upgrade.md`. Source-level work for this review is
+done; only production deployment/verification remains.
 
 ## References
 
