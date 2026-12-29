@@ -2807,8 +2807,6 @@ mod ws_upgrade_tests {
         let mut req = hyper::http::Request::builder()
             .method("CONNECT")
             .uri("https://test.local/-/ws")
-            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
-            .header("sec-websocket-version", "13")
             .body(())
             .unwrap();
         req.extensions_mut()

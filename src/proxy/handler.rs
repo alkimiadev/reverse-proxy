@@ -430,6 +430,7 @@ async fn claim_h2_upgrade(
     };
     *upstream_req.method_mut() = axum::http::Method::GET;
     upgrade_h1::reinject_upgrade_headers(&mut upstream_req, "websocket");
+    upgrade_h1::synthesize_ws_handshake_fields_if_missing(&mut upstream_req);
 
     let result = upgrade_h1::negotiate_h1_upgrade(
         &site.upstream_scheme,

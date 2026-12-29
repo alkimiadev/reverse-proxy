@@ -61,6 +61,31 @@ pub fn reinject_upgrade_headers(req: &mut Request<Body>, upgrade_token: &str) {
         .insert(CONNECTION, HeaderValue::from_static("upgrade"));
 }
 
+pub fn synthesize_ws_handshake_fields_if_missing(req: &mut Request<Body>) {
+    use axum::http::header::HeaderName;
+    use base64::Engine;
+    use rand::RngCore;
+
+    if req.headers().get("sec-websocket-key").is_none() {
+        let mut nonce = [0u8; 16];
+        rand::rng().fill_bytes(&mut nonce);
+        let encoded = base64::engine::general_purpose::STANDARD.encode(nonce);
+        if let Ok(value) = HeaderValue::from_str(&encoded) {
+            req.headers_mut().insert(
+                HeaderName::from_static("sec-websocket-key"),
+                value,
+            );
+        }
+    }
+
+    if req.headers().get("sec-websocket-version").is_none() {
+        req.headers_mut().insert(
+            HeaderName::from_static("sec-websocket-version"),
+            HeaderValue::from_static("13"),
+        );
+    }
+}
+
 pub fn apply_101_head_relay(mut parts: ResponseParts) -> ResponseParts {
     parts.headers.remove("server");
     parts.extensions.clear();
@@ -361,6 +386,46 @@ mod tests {
             req.headers().get("x-real-ip").unwrap(),
             "192.0.2.1"
         );
+    }
+
+    #[test]
+    fn synthesize_ws_handshake_fields_adds_key_and_version_when_missing() {
+        let mut req = Request::builder()
+            .method("GET")
+            .uri("http://127.0.0.1:1/-/ws")
+            .header("host", "example.com")
+            .body(Body::empty())
+            .unwrap();
+        synthesize_ws_handshake_fields_if_missing(&mut req);
+        let key = req.headers().get("sec-websocket-key").unwrap().to_str().unwrap();
+        assert_eq!(key.len(), 24);
+        assert!(key.ends_with("=="));
+        assert_eq!(req.headers().get("sec-websocket-version").unwrap(), "13");
+    }
+
+    #[test]
+    fn synthesize_ws_handshake_fields_generates_distinct_keys() {
+        let mut a = upgrade_request();
+        a.headers_mut().remove("sec-websocket-key");
+        a.headers_mut().remove("sec-websocket-version");
+        synthesize_ws_handshake_fields_if_missing(&mut a);
+        let mut b = upgrade_request();
+        b.headers_mut().remove("sec-websocket-key");
+        b.headers_mut().remove("sec-websocket-version");
+        synthesize_ws_handshake_fields_if_missing(&mut b);
+        assert_ne!(
+            a.headers().get("sec-websocket-key"),
+            b.headers().get("sec-websocket-key")
+        );
+    }
+
+    #[test]
+    fn synthesize_ws_handshake_fields_preserves_existing_client_headers() {
+        let mut req = upgrade_request();
+        let key_before = req.headers().get("sec-websocket-key").cloned();
+        synthesize_ws_handshake_fields_if_missing(&mut req);
+        assert_eq!(req.headers().get("sec-websocket-key"), key_before.as_ref());
+        assert_eq!(req.headers().get("sec-websocket-version").unwrap(), "13");
     }
 
     #[test]
