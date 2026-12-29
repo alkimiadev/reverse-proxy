@@ -51,6 +51,7 @@ pub fn test_dynamic_config() -> DynamicConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::validation::validate;
 
     #[test]
     fn test_static_config_fixture_is_valid() {
@@ -65,5 +66,13 @@ mod tests {
         assert!(!config.sites.is_empty());
         assert_eq!(config.rate_limit.requests_per_second, 10);
         assert_eq!(config.body.limit_bytes, 104857600);
+    }
+
+    #[test]
+    fn test_fixtures_pass_validation() {
+        let static_config = test_static_config();
+        let dynamic_config = test_dynamic_config();
+        let result = validate(&static_config, &dynamic_config, false);
+        assert!(result.is_ok(), "fixtures failed validation: {result:?}");
     }
 }

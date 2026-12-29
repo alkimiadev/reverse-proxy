@@ -320,6 +320,62 @@ upstream = "127.0.0.1:8080"
     }
 
     #[tokio::test]
+    async fn read_and_validate_config_acme_site_host_uncovered_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let config_content = r#"
+health_check_port = 9900
+
+[logging]
+level = "info"
+format = "text"
+
+[rate_limit]
+requests_per_second = 10
+burst = 20
+
+[body]
+limit_bytes = 104857600
+
+[[listeners]]
+bind_addr = "127.0.0.1"
+http_port = 80
+https_port = 443
+
+[listeners.tls]
+mode = "acme"
+acme_domains = ["test.local"]
+acme_cache_dir = "/tmp/acme-cache"
+acme_contact = "mailto:admin@test.local"
+
+[[listeners.sites]]
+host = "other.example.com"
+upstream = "127.0.0.1:8080"
+"#;
+        std::fs::write(&config_path, config_content).unwrap();
+
+        let result = read_and_validate_config(config_path.to_str().unwrap(), false).await;
+        assert!(result.is_err());
+        match result.unwrap_err() {
+            ReloadError::Validation(msg) => {
+                assert!(msg.contains("other.example.com"), "message: {msg}");
+                assert!(msg.contains("127.0.0.1"), "message: {msg}");
+            }
+            e => panic!("expected Validation error, got: {:?}", e),
+        }
+    }
+
+    #[tokio::test]
+    async fn read_and_validate_config_acme_site_host_covered_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(&config_path, valid_config_toml()).unwrap();
+
+        let result = read_and_validate_config(config_path.to_str().unwrap(), false).await;
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
     async fn read_and_validate_config_mtime_change_detected() {
         let dir = tempfile::tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
