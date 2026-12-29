@@ -318,7 +318,6 @@ async fn claim_h1_upgrade(
     remove_hop_by_hop(req.headers_mut());
 
     let mut upstream_req = match build_upgrade_upstream_request(
-        site,
         upstream,
         upstream_addr,
         host_owned,
@@ -415,7 +414,6 @@ async fn claim_h2_upgrade(
     remove_hop_by_hop(req.headers_mut());
 
     let mut upstream_req = match build_upgrade_upstream_request(
-        site,
         upstream,
         upstream_addr,
         host_owned,
@@ -533,7 +531,6 @@ fn spawn_upgrade_splice(
 
 #[allow(clippy::too_many_arguments)]
 fn build_upgrade_upstream_request(
-    site: &crate::config::dynamic_config::SiteConfig,
     upstream: &str,
     upstream_addr: &str,
     host_owned: &str,
@@ -543,7 +540,13 @@ fn build_upgrade_upstream_request(
     start: Instant,
     req: Request<Body>,
 ) -> Result<Request<Body>, Response> {
-    let upstream_uri = match build_upstream_uri(&site.upstream_scheme, &site.upstream, req.uri()) {
+    // Origin-form target: hyper would serialize an absolute-form URI as
+    // `GET http://127.0.0.1:3000/-/ws HTTP/1.1`, and Go's http.ReadRequest
+    // sets req.Host = URL.Host for absolute-form requests, overriding the
+    // explicit Host header on the wire. Backends that compare the request
+    // Host (e.g. Gitea's coder/websocket Accept origin check) would then see
+    // the upstream authority instead of the routed site host.
+    let upstream_uri = match build_origin_form_upstream_uri(req.uri()) {
         Ok(uri) => uri,
         Err(()) => {
             log_upstream_error!(host_owned, upstream_addr, "malformed upstream URI");
@@ -617,6 +620,21 @@ fn build_upstream_uri(scheme: &str, upstream: &str, original_uri: &Uri) -> Resul
     uri_string.parse::<Uri>().map_err(|e| {
         warn!(error = %e, uri = %uri_string, "failed to parse upstream URI");
     })
+}
+
+fn build_origin_form_upstream_uri(req_uri: &Uri) -> Result<Uri, ()> {
+    let path = if req_uri.path().is_empty() {
+        "/"
+    } else {
+        req_uri.path()
+    };
+    let query = req_uri
+        .query()
+        .map(|q| format!("?{}", q))
+        .unwrap_or_default();
+    format!("{}{}", path, query)
+        .parse::<Uri>()
+        .map_err(|e| warn!(error = %e, "failed to parse origin-form upstream URI"))
 }
 
 fn build_upstream_request(req: Request<Body>, upstream_uri: &Uri) -> anyhow::Result<Request<Body>> {

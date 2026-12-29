@@ -2873,6 +2873,188 @@ mod ws_upgrade_tests {
         proxy.await_idle(TEARDOWN_TIMEOUT).await;
     }
 
+    // Production 403 root-cause test (coder/websocket Accept origin-vs-Host
+    // check in Gitea): the h2 extended CONNECT carries :test.local as
+    // :authority (browsers send no `host` header on h2, and hyper's h2 server
+    // does not surface :authority as a URI authority for CONNECT streams), so
+    // the proxy must fall back to the routed site host for the upstream Host
+    // header — NOT the upstream 127.0.0.1:<port>, which would fail Gitea's
+    // origin check (`request Origin "test.local" is not authorized for Host
+    // "127.0.0.1:<port>"`).
+    #[tokio::test]
+    async fn h2_extended_connect_forwards_routed_host_header_for_origin_check() {
+        let capture = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = capture.local_addr().unwrap().port();
+        let capture_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = capture.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let captured = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
+                      connection: upgrade\r\nsec-websocket-accept: HSmrc0sMlYUkAGmm5OPpG2HaGWk=\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let _ = stream.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            captured
+        });
+
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{upstream_port}"),
+            true,
+            8,
+        )
+        .await;
+
+        let tls_stream = tls_harness::connect_tls_with_alpn(proxy.addr, Some(b"h2")).await;
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(&b"h2"[..]),
+            "test requires a real h2 connection"
+        );
+
+        let (mut sender, conn) = h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req = hyper::http::Request::builder()
+            .method("CONNECT")
+            .uri("https://test.local/-/ws")
+            .header("origin", "https://test.local")
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(h2::ext::Protocol::from_static("websocket"));
+
+        let (resp, _send_stream) = sender
+            .send_request(req, false)
+            .expect("send extended CONNECT");
+        let response = tokio::time::timeout(Duration::from_secs(5), resp)
+            .await
+            .expect("extended CONNECT response timed out")
+            .expect("h2 stream error");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::OK,
+            "claim path must relay the upstream 101 as a bare h2 200"
+        );
+
+        let captured_head = tokio::time::timeout(Duration::from_secs(5), capture_task)
+            .await
+            .expect("capture timed out")
+            .expect("capture task failed");
+
+        let _ = sender;
+        conn_task.abort();
+        proxy.await_idle(TEARDOWN_TIMEOUT).await;
+
+        assert!(
+            captured_head.starts_with("get /-/ws http/1.1"),
+            "upgrade upstream request must be origin-form; an absolute-form \
+             request line makes Go set req.Host from the URI authority, got:\n{captured_head}"
+        );
+        assert!(
+            captured_head.contains("host: test.local"),
+            "upstream must receive the routed site host as Host (Gitea's \
+             coder/websocket Accept compares Origin against it), got:\n{captured_head}"
+        );
+        assert!(
+            !captured_head.contains(&format!("host: 127.0.0.1:{upstream_port}")),
+            "upstream must never receive its own authority as Host, got:\n{captured_head}"
+        );
+    }
+
+    // Same origin-vs-Host guarantee for the h1 (RFC 6455) claim path —
+    // browser clients that negotiate h1 send Origin, and Gitea rejects the
+    // handshake unless the routed Host arrives (and not the upstream's own
+    // authority via an absolute-form request line).
+    #[tokio::test]
+    async fn h1_upgrade_forwards_routed_host_header_for_origin_check() {
+        let capture = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = capture.local_addr().unwrap().port();
+        let capture_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = capture.accept().await.unwrap();
+            let mut head = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let captured = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            stream
+                .write_all(
+                    b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
+                      connection: upgrade\r\nsec-websocket-accept: HSmrc0sMlYUkAGmm5OPpG2HaGWk=\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            let _ = stream.flush().await;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            captured
+        });
+
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{upstream_port}"),
+            true,
+            8,
+        )
+        .await;
+
+        let mut tls_stream = tls_harness::connect_tls(proxy.addr).await;
+        use tokio::io::AsyncWriteExt;
+        let request = b"GET /-/ws HTTP/1.1\r\nhost: test.local\r\n\
+             origin: https://test.local\r\n\
+             upgrade: websocket\r\nconnection: Upgrade\r\n\
+             sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             sec-websocket-version: 13\r\n\r\n";
+        tls_stream.write_all(request).await.unwrap();
+        let response = tls_harness::read_http_response(&mut tls_stream).await;
+        assert!(
+            response.starts_with("HTTP/1.1 101"),
+            "expected 101 from proxy, got:\n{response}"
+        );
+
+        drop(tls_stream);
+        proxy.await_idle(TEARDOWN_TIMEOUT).await;
+
+        let captured_head = tokio::time::timeout(Duration::from_secs(5), capture_task)
+            .await
+            .expect("capture timed out")
+            .expect("capture task failed");
+
+        assert!(
+            captured_head.starts_with("get /-/ws http/1.1"),
+            "upgrade upstream request must be origin-form; an absolute-form \
+             request line makes Go set req.Host from the URI authority, got:\n{captured_head}"
+        );
+        assert!(
+            captured_head.contains("host: test.local"),
+            "upstream must receive the routed site host as Host, got:\n{captured_head}"
+        );
+        assert!(
+            !captured_head.contains(&format!("host: 127.0.0.1:{upstream_port}")),
+            "upstream must never receive its own authority as Host, got:\n{captured_head}"
+        );
+    }
+
     // C2 fallback refusal (fast + clean, review #011 S1.4): with the claim
     // path claimed but the upstream dead, the extended CONNECT must resolve
     // quickly with 502 — never a hang.

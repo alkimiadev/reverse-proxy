@@ -252,6 +252,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn probe_origin_form_target() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+
+        let upstream = spawn_head_upstream(
+            listener,
+            b"HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\n\
+              connection: upgrade\r\nsec-websocket-accept: abc\r\n\r\n",
+        )
+        .await;
+
+        let req = Request::builder()
+            .method("GET")
+            .uri("/-/ws")
+            .header("host", "example.com")
+            .header("upgrade", "websocket")
+            .header("connection", "upgrade")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(Body::empty())
+            .unwrap();
+
+        let outcome = negotiate_h1_upgrade(
+            "http",
+            &upstream_addr,
+            req,
+            tls_config(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        )
+        .await;
+
+        match outcome {
+            Ok(o) => assert_eq!(o.upstream_status(), Some(101)),
+            Err(f) => panic!("origin-form probe failed: {f:?}"),
+        }
+        let sent = upstream.await.unwrap();
+        assert!(sent.contains("host: example.com"), "sent: {sent}");
+        assert!(sent.starts_with("GET /-/ws HTTP/1.1"), "sent: {sent}");
+    }
+
+    #[tokio::test]
     async fn upgrade_request_to_dead_port_fails_with_connect_error() {
         let failure = negotiate_h1_upgrade(
             "http",
