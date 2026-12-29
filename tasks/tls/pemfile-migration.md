@@ -1,7 +1,7 @@
 ---
 id: tls/pemfile-migration
 name: Migrate rustls-pemfile → rustls-pki-types parsing in src/tls/config.rs
-status: pending
+status: completed
 depends_on: [ops/dep-security-bumps]
 scope: narrow
 risk: low
@@ -45,8 +45,22 @@ same file — see `tls/chain-hygiene`).
 
 ## Notes
 
-> To be filled by implementation agent
+Landed inside commit 53b1dd8 (`ops/dep-security-bumps`) rather than as a
+separate commit: rustls 0.23.49 forced call-site changes in
+`src/tls/config.rs`, and leaving `rustls-pemfile` in place would have kept
+RUSTSEC-2025-0134 open, failing the `cargo audit` acceptance of that task.
+Coordinator verified this task's acceptance criteria on the merged state:
+no `rustls_pemfile` references remain, dep removed from Cargo.toml/Cargo.lock,
+`CertificateDer::pem_file_iter()` / `PrivateKeyDer::from_pem_file()` in use,
+error behavior preserved, all tests green.
+
+`rustls-pki-types` remains pinned `=1.12.0`; the spec's ≥1.16.0 preference is
+deliberately deferred to `ops/dep-maintenance-bumps` ("rustls-pki-types →
+latest 1.x"), which lands immediately after this task.
 
 ## Summary
 
-> To be filled on completion
+Migration executed as specified, riding the security-bumps commit for
+audit-cleanliness. Verified against acceptance criteria post-merge by the
+coordinator (cargo test 291 unit + 47 integration green, clippy clean,
+release build OK, cargo audit 0 findings).
