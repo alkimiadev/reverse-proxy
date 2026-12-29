@@ -1933,6 +1933,9 @@ mod chain_hygiene_tests {
         let addr = start_tls_server(server_config).await;
         let client = connect_tls(addr, make_client_config(&fixture.root_ye_anchor)).await;
         drop(client);
+    }
+}
+
 mod hsts_tests {
     use super::*;
 
