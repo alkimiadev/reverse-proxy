@@ -14,13 +14,15 @@ const ACME_TLS_ALPN_01: &[u8] = b"acme-tls/1";
 
 fn build_acme_server_config(
     resolver: Arc<rustls_acme::ResolvesServerCertAcme>,
+    max_served_chain_certs: usize,
 ) -> Result<Arc<ServerConfig>> {
+    let trimmed_resolver = super::chain::ChainTrimmingCertResolver::new(resolver, max_served_chain_certs);
     let provider = crypto_provider();
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS12, &TLS13])
         .context("failed to set TLS protocol versions")?
         .with_no_client_auth()
-        .with_cert_resolver(resolver);
+        .with_cert_resolver(trimmed_resolver);
     let mut config = (*Arc::new(config)).clone();
     config.alpn_protocols = vec![
         b"h2".to_vec(),
@@ -51,6 +53,7 @@ pub fn setup_tls(tls_config: &TlsConfig, shutdown: Arc<GracefulShutdown>) -> Res
             let config = super::config::build_manual_server_config(
                 &tls_config.cert_path,
                 &tls_config.key_path,
+                tls_config.max_served_chain_certs,
             )?;
             Ok(TlsMode::Manual(Arc::new(config)))
         }
@@ -71,7 +74,7 @@ pub fn setup_tls(tls_config: &TlsConfig, shutdown: Arc<GracefulShutdown>) -> Res
 
             let super::acme::AcmeTlsSetup { resolver, state } = acme_tls_config.setup()?;
 
-            let default_config = build_acme_server_config(resolver.clone())?;
+            let default_config = build_acme_server_config(resolver.clone(), tls_config.max_served_chain_certs)?;
 
             spawn_acme_state(state, tls_config.acme_domains.clone(), shutdown);
 
@@ -114,7 +117,7 @@ mod tests {
     #[test]
     fn test_build_acme_server_config() {
         let resolver = make_test_resolver();
-        let config = build_acme_server_config(resolver);
+        let config = build_acme_server_config(resolver, 3);
         assert!(config.is_ok());
 
         let config = config.unwrap();
@@ -131,6 +134,7 @@ mod tests {
             acme_cache_dir: String::new(),
             acme_directory: "production".to_string(),
             acme_contact: String::new(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: "/some/key.pem".to_string(),
         };
@@ -149,6 +153,7 @@ mod tests {
             acme_cache_dir: String::new(),
             acme_directory: "production".to_string(),
             acme_contact: String::new(),
+            max_served_chain_certs: 3,
             cert_path: "/some/cert.pem".to_string(),
             key_path: String::new(),
         };
@@ -167,6 +172,7 @@ mod tests {
             acme_cache_dir: "/tmp/cache".to_string(),
             acme_directory: "staging".to_string(),
             acme_contact: "mailto:admin@example.com".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -185,6 +191,7 @@ mod tests {
             acme_cache_dir: String::new(),
             acme_directory: "staging".to_string(),
             acme_contact: "mailto:admin@example.com".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -203,6 +210,7 @@ mod tests {
             acme_cache_dir: String::new(),
             acme_directory: "production".to_string(),
             acme_contact: String::new(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };

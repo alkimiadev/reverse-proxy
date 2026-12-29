@@ -128,6 +128,7 @@ standard `postrotate` logrotate configs (rename + signal) without the
 | `tls.acme_contact` | `String` | Contact email for ACME registration (e.g., `"mailto:admin@example.com"`). Required for production; Let's Encrypt rejects registrations without a contact email. Must contain a non-empty email after `mailto:` with an `@` sign. See OQ-10, OQ-13. |
 | `tls.cert_path` | `String` | Certificate file path (manual mode only) |
 | `tls.key_path` | `String` | Private key file path (manual mode only) |
+| `tls.max_served_chain_certs` | `usize` | Maximum number of certificates served to TLS clients (leaf + intermediates). Applies to both ACME and manual modes as chain post-processing before the cert resolver. Certificates are never dropped silently: trailing self-signed trust-anchor certs are dropped with a WARN naming how many were dropped and by which rule, and any further truncation to the cap logs a WARN with counts. Default: `3`; must be 1–16 (see validation rule 26). |
 
 **Note on `X-Forwarded-Proto`**: The `X-Forwarded-Proto` header is derived
 from which listener port received the request: `https` for requests on the
@@ -211,6 +212,7 @@ Phase 2.
 | `listeners[].https_port` | `u16` | `443` | No |
 | `listeners[].tls.acme_directory` | `String` | `"production"` | No |
 | `listeners[].tls.acme_contact` | `String` | — | Yes (ACME mode only) |
+| `listeners[].tls.max_served_chain_certs` | `usize` | `3` | No |
 | `sites[].upstream_scheme` | `String` | `"http"` | No |
 | `sites[].upstream_connect_timeout_secs` | `u64` | `5` | No |
 | `sites[].upstream_request_timeout_secs` | `u64` | `60` | No |
@@ -504,6 +506,12 @@ On startup, the config is validated:
     TLS handshakes on that SNI — the failure is now caught at config time with
     an error naming the offending host and listener (review #013 W4). Manual
     mode is exempt (cert serving is SNI-agnostic there today).
+26. `tls.max_served_chain_certs` must be > 0 and <= 16. The served chain always
+    includes at least the leaf (a value of 0 would serve no certificate), and
+    values above 16 would serve an absurdly long chain. The default (3) matches
+    the leaf + intermediates shape of a real CA chain; trust anchors are already
+    dropped before the cap applies, so raising it should rarely be necessary
+    (review #013 W1 / task `tls/chain-hygiene`).
 
 On SIGHUP reload, the same validation applies. If the new config fails
 validation, the reload is rejected and the old config remains active. An error

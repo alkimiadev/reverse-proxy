@@ -80,6 +80,12 @@ pub struct TlsConfig {
     pub cert_path: String,
     #[serde(default)]
     pub key_path: String,
+    #[serde(default = "default_max_served_chain_certs")]
+    pub max_served_chain_certs: usize,
+}
+
+fn default_max_served_chain_certs() -> usize {
+    crate::tls::chain::DEFAULT_MAX_SERVED_CHAIN_CERTS
 }
 
 fn default_acme_directory() -> String {
@@ -351,6 +357,7 @@ acme_cache_dir = "/tmp/cache"
         assert_eq!(listener.http_port, 80);
         assert_eq!(listener.https_port, 443);
         assert_eq!(listener.tls.acme_directory, "production");
+        assert_eq!(listener.tls.max_served_chain_certs, 3);
         assert!(listener.sites.is_empty());
     }
 

@@ -5,6 +5,7 @@ use thiserror::Error;
 
 use super::dynamic_config::DynamicConfig;
 use super::static_config::StaticConfig;
+use crate::tls::chain::MAX_SERVED_CHAIN_CERTS_UPPER_BOUND;
 
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -85,6 +86,16 @@ pub enum ValidationError {
     TlsHandshakeTimeoutZero { value: u64 },
     #[error("max_connections must be > 0, got {value}")]
     MaxConnectionsZero { value: usize },
+    #[error("listener {bind_addr}: max_served_chain_certs must be > 0, got {value}")]
+    MaxServedChainCertsZero { bind_addr: String, value: usize },
+    #[error(
+        "listener {bind_addr}: max_served_chain_certs must be <= {upper_bound}, got {value}"
+    )]
+    MaxServedChainCertsTooLarge {
+        bind_addr: String,
+        value: usize,
+        upper_bound: usize,
+    },
     #[error(
         "max_connections ({max_connections}) + reserved FDs ({reserved}) exceeds soft RLIMIT_NOFILE ({soft_limit}); \
          raise nofile (docker-compose ulimits / systemd LimitNOFILE, e.g. 8192) or lower max_connections"
@@ -149,6 +160,19 @@ pub fn validate(
                 bind_addr: listener.bind_addr.clone(),
                 http_port: listener.http_port,
                 https_port: listener.https_port,
+            });
+        }
+
+        if listener.tls.max_served_chain_certs == 0 {
+            errors.push(ValidationError::MaxServedChainCertsZero {
+                bind_addr: listener.bind_addr.clone(),
+                value: listener.tls.max_served_chain_certs,
+            });
+        } else if listener.tls.max_served_chain_certs > MAX_SERVED_CHAIN_CERTS_UPPER_BOUND {
+            errors.push(ValidationError::MaxServedChainCertsTooLarge {
+                bind_addr: listener.bind_addr.clone(),
+                value: listener.tls.max_served_chain_certs,
+                upper_bound: MAX_SERVED_CHAIN_CERTS_UPPER_BOUND,
             });
         }
 
@@ -407,6 +431,7 @@ mod tests {
     use super::*;
     use crate::config::dynamic_config::{BodyConfig, DynamicConfig, RateLimitConfig, SiteConfig};
     use crate::config::static_config::{ListenerConfig, LoggingConfig, StaticConfig, TlsConfig};
+    use crate::tls::chain::DEFAULT_MAX_SERVED_CHAIN_CERTS;
     use std::fs;
 
     fn valid_static_config() -> StaticConfig {
@@ -421,6 +446,7 @@ mod tests {
                     acme_cache_dir: String::new(),
                     acme_directory: "production".to_string(),
                     acme_contact: String::new(),
+                    max_served_chain_certs: 3,
                     cert_path: String::new(),
                     key_path: String::new(),
                 },
@@ -484,6 +510,7 @@ mod tests {
             acme_cache_dir: "/tmp/acme-cache".to_string(),
             acme_directory: "production".to_string(),
             acme_contact: "mailto:admin@example.com".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         }
@@ -496,6 +523,7 @@ mod tests {
             acme_cache_dir: String::new(),
             acme_directory: "production".to_string(),
             acme_contact: String::new(),
+            max_served_chain_certs: 3,
             cert_path: cert.to_string(),
             key_path: key.to_string(),
         }
@@ -597,6 +625,7 @@ mod tests {
             acme_cache_dir: "/tmp/cache".to_string(),
             acme_directory: "production".to_string(),
             acme_contact: "mailto:admin@example.com".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -618,6 +647,7 @@ mod tests {
             acme_cache_dir: String::new(),
             acme_directory: "production".to_string(),
             acme_contact: String::new(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -1015,6 +1045,7 @@ mod tests {
             acme_cache_dir: "/tmp/cache".to_string(),
             acme_directory: "production".to_string(),
             acme_contact: String::new(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -1041,6 +1072,7 @@ mod tests {
             acme_cache_dir: "/tmp/cache".to_string(),
             acme_directory: "production".to_string(),
             acme_contact: "admin@example.com".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -1067,6 +1099,7 @@ mod tests {
             acme_cache_dir: "/tmp/cache".to_string(),
             acme_directory: "production".to_string(),
             acme_contact: "mailto:admin@example.com".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -1089,6 +1122,7 @@ mod tests {
             acme_cache_dir: "/tmp/cache".to_string(),
             acme_directory: "production".to_string(),
             acme_contact: "mailto:".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -1115,6 +1149,7 @@ mod tests {
             acme_cache_dir: "/tmp/cache".to_string(),
             acme_directory: "production".to_string(),
             acme_contact: "mailto:user".to_string(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         };
@@ -1414,6 +1449,55 @@ mod tests {
     }
 
     #[test]
+    fn rule_max_served_chain_certs_zero_rejected() {
+        let mut config = valid_static_config();
+        config.listeners[0].tls.max_served_chain_certs = 0;
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert!(errors.iter().any(
+            |e| matches!(e, ValidationError::MaxServedChainCertsZero { value: 0, .. })
+        ));
+    }
+
+    #[test]
+    fn rule_max_served_chain_certs_too_large_rejected() {
+        let mut config = valid_static_config();
+        config.listeners[0].tls.max_served_chain_certs = 17;
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert!(errors.iter().any(
+            |e| matches!(e, ValidationError::MaxServedChainCertsTooLarge { value: 17, .. })
+        ));
+    }
+
+    #[test]
+    fn rule_max_served_chain_certs_default_and_bounds_valid() {
+        let mut config = valid_static_config();
+        assert_eq!(
+            config.listeners[0].tls.max_served_chain_certs,
+            DEFAULT_MAX_SERVED_CHAIN_CERTS
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&cert_path, "cert").unwrap();
+        fs::write(&key_path, "key").unwrap();
+        config.listeners[0].tls = make_manual_tls(
+            cert_path.to_str().unwrap(),
+            key_path.to_str().unwrap(),
+        );
+        config.listeners[0].tls.max_served_chain_certs = 1;
+        let dynamic = valid_dynamic_config();
+        assert!(validate(&config, &dynamic, false).is_ok());
+        config.listeners[0].tls.max_served_chain_certs = 16;
+        assert!(validate(&config, &dynamic, false).is_ok());
+    }
+
+    #[test]
     fn rule20_acme_site_host_uncovered_rejected() {
         let config = make_static_with_sites(
             vec![SiteConfig {
@@ -1604,6 +1688,7 @@ mod tests {
                 acme_cache_dir: "/tmp/cache".to_string(),
                 acme_directory: "production".to_string(),
                 acme_contact: "mailto:admin@example.com".to_string(),
+                max_served_chain_certs: 3,
                 cert_path: String::new(),
                 key_path: String::new(),
             },
