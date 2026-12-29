@@ -65,6 +65,7 @@ connections remain HTTP/1.1.
 | [028](decisions/028-admin-http-api.md) | Authenticated HTTP Admin API | Accepted |
 | [029](decisions/029-config-reload-toctou.md) | Config File TOCTOU Mitigation on Reload | Accepted |
 | [030](decisions/030-wildcard-flag-consistency.md) | Store cli_allow_wildcard_bind in ConfigReloadHandle | Accepted |
+| [031](decisions/031-ocsp-stapling.md) | OCSP Stapling — Wontfix | Accepted (Wontfix) |
 
 ## Open Questions
 

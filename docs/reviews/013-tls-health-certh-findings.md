@@ -1,6 +1,6 @@
 ---
 status: open
-last_updated: 2026-12-27
+last_updated: 2026-12-29
 reviewed_code:
   - src/tls/config.rs
   - src/tls/acceptor.rs
@@ -99,7 +99,7 @@ mode (review #006 §5.5 already notes expiry/chain validity are unchecked);
 (4) manual-mode certs are loaded once at startup with no expiry monitoring —
 expired manual cert currently requires restart with no warning until then.
 
-### W2. OCSP stapling — rustls has protocol support but no fetcher; recommend documented WONTFIX [decision, no code]
+### W2. OCSP stapling — rustls has protocol support but no fetcher; ~~recommend documented WONTFIX~~ decided WONTFIX [ADR-031]
 
 **Locations**: `src/tls/config.rs:78` (uses `with_single_cert`, no OCSP
 path), `src/tls/acceptor.rs:36-40` (ACME resolver)
@@ -116,6 +116,13 @@ rustls-acme 0.12 exposes no OCSP hooks at all.
 `docs/architecture/decisions/` (LE is deprecating OCSP support broadly;
 many scanners flag it reflexively). Revisit only if a compliance requirement
 mandates it. This is the operator's decision to confirm.
+
+**Update (2026-12-29): decided WONTFIX.** The operator confirmed this
+decision and recorded it in
+[ADR-031](../architecture/decisions/031-ocsp-stapling.md): no stapling
+pipeline is built or adopted; the scan deduction is accepted. Reopen
+condition: a compliance requirement mandating OCSP. CRL-based revocation
+checking is noted there as the alternative direction, also WONTFIX today.
 
 ### W3. ACME renewal has a silent-stop failure mode [verify + small fix, can ride with W1]
 
@@ -209,8 +216,8 @@ adding as hardening (review #006 §5.5) but are not what prod needs today.
    `src/tls/`.
 3. **Land W1 fix + W3 status exposure + W4 validation** as one TLS-hygiene
    unit. Size S-M.
-4. **Document W2 (OCSP) as WONTFIX** in a short ADR (or flip to "fix" if
-   operator requires scan perfection). Size S (docs only).
+4. ~~**Document W2 (OCSP) as WONTFIX** in a short ADR~~ — **done**
+   ([ADR-031](../architecture/decisions/031-ocsp-stapling.md), 2026-12-29).
 5. Defer S1 (ticketer).
 
 ## References
@@ -222,4 +229,6 @@ adding as hardening (review #006 §5.5) but are not what prod needs today.
 - [Review #006](006-attack-surface-review.md) §5.5, §1.2, §11 — unchecked
   cert validity, SNI non-validation, response-mutation surface
 - CertH scan: https://certh.csr.plus/domain/git.alk.dev (A, 98/100)
+- [ADR-031](../architecture/decisions/031-ocsp-stapling.md) — W2 decision
+  (OCSP stapling WONTFIX)
 - RFC 6797 (HSTS), RFC 8737 (TLS-ALPN-01), rustls/rustls#31 (OCSP status)

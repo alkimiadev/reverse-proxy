@@ -324,6 +324,7 @@ All design decisions are documented as ADRs in [decisions/](decisions/).
 | [012](decisions/012-cipher-suite-restriction.md) | Restrict cipher suites | Match nginx scope: four ECDHE-AES-GCM suites for TLS 1.2, all TLS 1.3 suites |
 | [019](decisions/019-multi-config-listeners.md) | Multi-config listeners | `[[listeners]]` supporting both dedicated-IP and shared-IP deployment models |
 | [023](decisions/023-http2-client-facing.md) | HTTP/2 client-facing support | ALPN-based protocol detection; `h2` and `http/1.1` advertised |
+| [031](decisions/031-ocsp-stapling.md) | OCSP stapling Wontfix | rustls has no OCSP fetcher/refresher; rustls-acme 0.12 has no hooks (production mode); ecosystem deprecating OCSP in favor of CRLs |
 
 ## Open Questions
 
