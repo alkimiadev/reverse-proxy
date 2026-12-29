@@ -1,7 +1,7 @@
 ---
 id: tls/adr-ocsp-wontfix
 name: "ADR — OCSP stapling: documented WONTFIX (ecosystem deprecation, CRL direction)"
-status: pending
+status: completed
 depends_on: []
 scope: narrow
 risk: low
@@ -59,6 +59,31 @@ Docs-only change; no code, no dependency changes.
 
 > To be filled by implementation agent
 
+- ADR filename: `031-ocsp-stapling.md` (next number in sequence after 030).
+- Followed the existing ADR structure (Status/Context/Decision/Rationale/
+  Consequences/References) per ADR-004/022/030; the "decision not to do"
+  pattern follows ADR-022.
+- Production mode (ACME via rustls-acme 0.12, no OCSP hooks) cited explicitly
+  as the deciding constraint, per acceptance criteria.
+- Review #013 W2 marked decided WONTFIX with an update block linking to the
+  ADR; ADR references review #013 W2 — both directions.
+- Also registered ADR-031 in the ADR tables of `docs/architecture/README.md`
+  and `docs/architecture/tls.md` (repo convention).
+- Review #013 frontmatter `status` stays `open` (C1/W1/W3/W4 remain undone);
+  only `last_updated` bumped, matching how prior reviews keep a
+  whole-review status until all findings are dispositioned. Per-finding
+  disposition recorded inline in the W2 section, as review #002 W8 did.
+
 ## Summary
 
 > To be filled on completion
+
+Wrote [ADR-031](../../../docs/architecture/decisions/031-ocsp-stapling.md)
+recording OCSP stapling = WONTFIX: rustls 0.23 carries an OCSP DER blob but
+ships no fetcher/verifier/refresher; rustls-acme 0.12 (the production ACME
+mode) exposes no OCSP hooks — the deciding constraint; rustls deprecates
+OCSP in favor of CRL sets and Let's Encrypt is deprecating its
+OCSPResponder. Consequences recorded (scanners keep flagging; compliance
+mandate reopens the ADR), CRL-based checking noted as the alternative
+direction, also WONTFIX. Cross-linked review #013 W2 both directions and
+marked it decided WONTFIX (fix sequence item 4 → done). Docs only.
