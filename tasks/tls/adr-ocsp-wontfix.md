@@ -1,6 +1,6 @@
 ---
 id: tls/adr-ocsp-wontfix
-name: ADR — OCSP stapling: documented WONTFIX (ecosystem deprecation, CRL direction)
+name: "ADR — OCSP stapling: documented WONTFIX (ecosystem deprecation, CRL direction)"
 status: pending
 depends_on: []
 scope: narrow
