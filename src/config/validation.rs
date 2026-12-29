@@ -73,6 +73,8 @@ pub enum ValidationError {
     UpstreamSchemeInvalid { host: String, scheme: String },
     #[error("listener {bind_addr}: ACME mode requires acme_contact to be a valid mailto: URI (e.g., \"mailto:admin@example.com\")")]
     AcmeContactInvalid { bind_addr: String },
+    #[error("listener {bind_addr}: site '{host}' is not covered by acme_domains (ACME mode requires every site host to be listed in the listener's acme_domains)")]
+    AcmeSiteHostUncovered { bind_addr: String, host: String },
     #[error("admin_key_path must be an absolute path or empty, got '{path}'")]
     AdminKeyPathNotAbsolute { path: String },
     #[error("admin_key_path must not contain '..' path traversal: '{path}'")]
@@ -156,6 +158,25 @@ pub fn validate(
                     errors.push(ValidationError::AcmeDomainsEmpty {
                         bind_addr: listener.bind_addr.clone(),
                     });
+                } else {
+                    // acme_domains entries are exact hostnames in the current
+                    // config format; wildcards (e.g. "*.example.com") are not
+                    // supported. If wildcard support is ever added, this rule
+                    // must be updated to match sites against wildcard entries.
+                    // Comparison is case-insensitive because DNS names are.
+                    for site in &listener.sites {
+                        let covered = listener
+                            .tls
+                            .acme_domains
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(&site.host));
+                        if !covered {
+                            errors.push(ValidationError::AcmeSiteHostUncovered {
+                                bind_addr: listener.bind_addr.clone(),
+                                host: site.host.clone(),
+                            });
+                        }
+                    }
                 }
                 let contact = &listener.tls.acme_contact;
                 if contact.is_empty() || !contact.starts_with("mailto:") {
@@ -1384,5 +1405,209 @@ mod tests {
         assert!(errors
             .iter()
             .any(|e| matches!(e, ValidationError::MaxConnectionsZero { value: 0 })));
+    }
+
+    #[test]
+    fn rule20_acme_site_host_uncovered_rejected() {
+        let config = make_static_with_sites(
+            vec![SiteConfig {
+                host: "other.example.com".to_string(),
+                upstream: "127.0.0.1:8080".to_string(),
+                ..valid_dynamic_config().sites[0].clone()
+            }],
+            make_acme_tls(),
+        );
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        let uncovered: Vec<_> = errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::AcmeSiteHostUncovered { .. }))
+            .collect();
+        assert_eq!(uncovered.len(), 1);
+        let msg = uncovered[0].to_string();
+        assert!(msg.contains("other.example.com"), "message: {msg}");
+        assert!(msg.contains("127.0.0.1"), "message: {msg}");
+    }
+
+    #[test]
+    fn rule20_acme_site_host_covered_accepted() {
+        let config = make_static_with_sites(
+            vec![SiteConfig {
+                host: "test.local".to_string(),
+                upstream: "127.0.0.1:8080".to_string(),
+                ..valid_dynamic_config().sites[0].clone()
+            }],
+            make_acme_tls(),
+        );
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rule20_acme_site_host_case_insensitive_match_accepted() {
+        let config = make_static_with_sites(
+            vec![SiteConfig {
+                host: "Test.Local".to_string(),
+                upstream: "127.0.0.1:8080".to_string(),
+                ..valid_dynamic_config().sites[0].clone()
+            }],
+            make_acme_tls(),
+        );
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rule20_manual_mode_site_host_exempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&cert_path, "cert").unwrap();
+        fs::write(&key_path, "key").unwrap();
+
+        let config = make_static_with_sites(
+            vec![SiteConfig {
+                host: "uncovered.example.com".to_string(),
+                upstream: "127.0.0.1:8080".to_string(),
+                ..valid_dynamic_config().sites[0].clone()
+            }],
+            make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
+        );
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rule20_mixed_listeners_only_uncovered_acme_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("cert.pem");
+        let key_path = dir.path().join("key.pem");
+        fs::write(&cert_path, "cert").unwrap();
+        fs::write(&key_path, "key").unwrap();
+
+        let config = StaticConfig {
+            listeners: vec![
+                ListenerConfig {
+                    bind_addr: "127.0.0.1".to_string(),
+                    http_port: 80,
+                    https_port: 443,
+                    tls: make_acme_tls(),
+                    sites: vec![SiteConfig {
+                        host: "test.local".to_string(),
+                        upstream: "127.0.0.1:8080".to_string(),
+                        upstream_scheme: "http".to_string(),
+                        upstream_connect_timeout_secs: 5,
+                        upstream_request_timeout_secs: 60,
+                    }],
+                },
+                ListenerConfig {
+                    bind_addr: "127.0.0.2".to_string(),
+                    http_port: 80,
+                    https_port: 444,
+                    tls: make_acme_tls(),
+                    sites: vec![SiteConfig {
+                        host: "other.example.com".to_string(),
+                        upstream: "127.0.0.1:9090".to_string(),
+                        upstream_scheme: "http".to_string(),
+                        upstream_connect_timeout_secs: 5,
+                        upstream_request_timeout_secs: 60,
+                    }],
+                },
+                ListenerConfig {
+                    bind_addr: "127.0.0.3".to_string(),
+                    http_port: 80,
+                    https_port: 445,
+                    tls: make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
+                    sites: vec![SiteConfig {
+                        host: "uncovered.example.com".to_string(),
+                        upstream: "127.0.0.1:9091".to_string(),
+                        upstream_scheme: "http".to_string(),
+                        upstream_connect_timeout_secs: 5,
+                        upstream_request_timeout_secs: 60,
+                    }],
+                },
+            ],
+            allow_wildcard_bind: false,
+            health_check_port: 9900,
+            admin_key_path: "/etc/reverse-proxy/admin-key".to_string(),
+            shutdown_timeout_secs: 30,
+            connection_idle_timeout_secs: 60,
+            tls_handshake_timeout_secs: 10,
+            max_connections: 1024,
+            logging: LoggingConfig::default(),
+        };
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        let uncovered: Vec<_> = errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::AcmeSiteHostUncovered { .. }))
+            .collect();
+        assert_eq!(uncovered.len(), 1);
+        let msg = uncovered[0].to_string();
+        assert!(msg.contains("other.example.com"), "message: {msg}");
+        assert!(msg.contains("127.0.0.2"), "message: {msg}");
+    }
+
+    #[test]
+    fn rule20_acme_multiple_sites_all_uncovered_rejected() {
+        let mut config = make_static_with_sites(
+            vec![SiteConfig {
+                host: "a.example.com".to_string(),
+                upstream: "127.0.0.1:8080".to_string(),
+                ..valid_dynamic_config().sites[0].clone()
+            }],
+            make_acme_tls(),
+        );
+        config.listeners[0].sites.push(SiteConfig {
+            host: "b.example.com".to_string(),
+            upstream: "127.0.0.1:8080".to_string(),
+            ..valid_dynamic_config().sites[0].clone()
+        });
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        let uncovered: Vec<_> = errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::AcmeSiteHostUncovered { .. }))
+            .collect();
+        assert_eq!(uncovered.len(), 2);
+    }
+
+    #[test]
+    fn rule20_acme_empty_domains_skips_site_check() {
+        let config = make_static_with_sites(
+            vec![SiteConfig {
+                host: "test.local".to_string(),
+                upstream: "127.0.0.1:8080".to_string(),
+                ..valid_dynamic_config().sites[0].clone()
+            }],
+            TlsConfig {
+                mode: "acme".to_string(),
+                acme_domains: vec![],
+                acme_cache_dir: "/tmp/cache".to_string(),
+                acme_directory: "production".to_string(),
+                acme_contact: "mailto:admin@example.com".to_string(),
+                cert_path: String::new(),
+                key_path: String::new(),
+            },
+        );
+        let dynamic = valid_dynamic_config();
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::AcmeDomainsEmpty { .. })));
+        assert!(!errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::AcmeSiteHostUncovered { .. })));
     }
 }

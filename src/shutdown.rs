@@ -284,4 +284,61 @@ upstream = "127.0.0.1:8080"
         let loaded = reload_handle.load();
         assert_eq!(loaded.rate_limit.requests_per_second, 10);
     }
+
+    #[tokio::test]
+    async fn sighup_reload_acme_uncovered_site_keeps_old() {
+        use crate::config::test_fixtures;
+
+        let config_arc = Arc::new(arc_swap::ArcSwap::from_pointee(
+            test_fixtures::test_dynamic_config(),
+        ));
+        let static_config = test_fixtures::test_static_config();
+        let reload_handle = Arc::new(crate::config::ConfigReloadHandle::new(
+            config_arc.clone(),
+            static_config,
+            false,
+        ));
+
+        let dir = tempfile::tempdir().unwrap();
+        let config_content = r#"
+health_check_port = 9900
+admin_key_path = "/tmp/test-admin-key"
+
+[logging]
+level = "info"
+format = "text"
+
+[rate_limit]
+requests_per_second = 20
+burst = 40
+
+[body]
+limit_bytes = 104857600
+
+[[listeners]]
+bind_addr = "127.0.0.1"
+http_port = 80
+https_port = 443
+
+[listeners.tls]
+mode = "acme"
+acme_domains = ["test.local"]
+acme_cache_dir = "/tmp/acme-cache"
+acme_directory = "staging"
+acme_contact = "mailto:admin@test.local"
+
+[[listeners.sites]]
+host = "other.example.com"
+upstream = "127.0.0.1:8080"
+"#;
+        let config_path = dir.path().join("config.toml");
+        tokio::fs::write(&config_path, config_content)
+            .await
+            .unwrap();
+
+        handle_sighup_reload(&reload_handle, config_path.to_str().unwrap()).await;
+
+        let loaded = reload_handle.load();
+        assert_eq!(loaded.rate_limit.requests_per_second, 10);
+    }
 }

@@ -479,6 +479,13 @@ On startup, the config is validated:
     FDs, and stdin/stdout/stderr. A soft limit at or below the Docker default
     (1024) also triggers a prominent startup warning even when the budget
     fits (review #010 C2).
+25. In ACME mode, every site `host` on the listener must appear in that
+    listener's `acme_domains` list (exact hostname match, case-insensitive;
+    wildcards such as `*.example.com` are not supported in `acme_domains`).
+    A site whose host is not in the list would receive no certificate and fail
+    TLS handshakes on that SNI — the failure is now caught at config time with
+    an error naming the offending host and listener (review #013 W4). Manual
+    mode is exempt (cert serving is SNI-agnostic there today).
 
 On SIGHUP reload, the same validation applies. If the new config fails
 validation, the reload is rejected and the old config remains active. An error
