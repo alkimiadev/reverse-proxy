@@ -726,7 +726,11 @@ mod tests {
         let key_der = key_pair.serialize_der();
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
 
-        let config = rustls::ServerConfig::builder()
+        let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der], private_key)
             .unwrap();
@@ -734,7 +738,11 @@ mod tests {
     }
 
     fn test_client_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
-        let config = rustls::ClientConfig::builder()
+        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .dangerous()
             .with_custom_certificate_verifier(std::sync::Arc::new(UnverifiedCert))
             .with_no_client_auth();

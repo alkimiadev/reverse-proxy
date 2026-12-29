@@ -81,7 +81,7 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
     let rate_limiter = Arc::new(RateLimiter::new(config_arc.clone()));
 
     let http_client = create_http_client();
-    let https_client = create_https_client();
+    let https_client = create_https_client().context("failed to build HTTPS client")?;
 
     let proxy_state = Arc::new(ProxyState {
         config: config_arc.clone(),
@@ -233,7 +233,7 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
     let mut https_server_handles = Vec::new();
 
     for ((listener_config, tcp_listener), tls_acceptor) in
-        bound_listeners.into_iter().zip(tls_acceptors.into_iter())
+        bound_listeners.into_iter().zip(tls_acceptors)
     {
         let shutdown_rx = shutdown.subscribe();
 

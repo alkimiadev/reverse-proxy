@@ -1,16 +1,13 @@
-use std::fs::File;
-use std::io::BufReader;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use rustls::crypto::aws_lc_rs::cipher_suite;
 use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::version::{TLS12, TLS13};
 use rustls::ServerConfig;
 use rustls::SupportedCipherSuite;
-use rustls_pemfile;
-
 static RESTRICTED_CIPHER_SUITES: &[SupportedCipherSuite] = &[
     cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -31,11 +28,9 @@ pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 pub fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open certificate file: {path}"))?;
-    let mut reader = BufReader::new(file);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(path)
+        .with_context(|| format!("failed to open certificate file: {path}"))?
+        .collect::<Result<_, _>>()
         .with_context(|| format!("failed to parse certificate file: {path}"))?;
     if certs.is_empty() {
         bail!("no certificates found in {path}");
@@ -44,12 +39,9 @@ pub fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
 }
 
 pub fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open private key file: {path}"))?;
-    let mut reader = BufReader::new(file);
-    let key = rustls_pemfile::private_key(&mut reader)
+    let key = PrivateKeyDer::from_pem_file(path)
         .with_context(|| format!("failed to parse private key file: {path}"))?;
-    key.context(format!("no private key found in {path}"))
+    Ok(key)
 }
 
 pub fn build_manual_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig> {

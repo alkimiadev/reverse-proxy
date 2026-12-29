@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 
+use anyhow::Context;
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::extract::{ConnectInfo, State};
@@ -267,12 +268,16 @@ pub fn create_http_client() -> Client<HttpConnector, Body> {
         .build(connector)
 }
 
-pub fn create_https_client() -> Client<hyper_rustls::HttpsConnector<HttpConnector>, Body> {
+pub fn create_https_client() -> anyhow::Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>> {
     let mut http_connector = HttpConnector::new();
     http_connector.set_connect_timeout(Some(Duration::from_secs(CONNECT_TIMEOUT_CEILING_SECS)));
     http_connector.enforce_http(false);
 
-    let tls_config = rustls::ClientConfig::builder()
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .context("failed to set client TLS protocol versions")?
         .with_root_certificates(root_certs())
         .with_no_client_auth();
 
@@ -282,10 +287,10 @@ pub fn create_https_client() -> Client<hyper_rustls::HttpsConnector<HttpConnecto
         .enable_http1()
         .wrap_connector(http_connector);
 
-    Client::builder(TokioExecutor::new())
+    Ok(Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
-        .build(https_connector)
+        .build(https_connector))
 }
 
 fn root_certs() -> rustls::RootCertStore {
@@ -342,7 +347,7 @@ mod tests {
                 },
             ))),
             http_client: create_http_client(),
-            https_client: create_https_client(),
+            https_client: create_https_client().expect("failed to build HTTPS client"),
         })
     }
 

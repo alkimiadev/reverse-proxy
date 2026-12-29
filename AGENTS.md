@@ -112,6 +112,16 @@ TOML. See `docs/architecture/config.md` for full schema. Key validation rules:
 - `admin_key_path` must be an absolute path or empty (empty disables admin);
   path traversal (`..`) is rejected; default is `/etc/reverse-proxy/admin-key`
 
+## Dependency hygiene
+
+All dependencies are exactly-pinned (`=x.y.z`), so updates never happen
+implicitly — staleness is invisible until explicitly checked. At each review
+pass, run a staleness check `cargo update --dry-run` and `cargo audit`
+against the current lock, and land advisory-driven bumps before other work.
+Advisories that cannot be fixed without a deferred breaking-tier bump
+(e.g. unmaintained transitives of rustls-acme) are enumerated with a reason
+in `.cargo/audit.toml`.
+
 ## Testing
 
 Tests use `rcgen` for self-signed certificate generation and `reqwest` for

@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # chrono is pulled in only by rustls-acme 0.12; the unmaintained advisory is
+    # resolved by the rustls-acme 0.13+ bump deferred to the breaking-tier
+    # maintenance window (review #012 S1).
+    "RUSTSEC-2026-0543",
+]
