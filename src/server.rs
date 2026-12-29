@@ -521,14 +521,10 @@ pub async fn serve_https_listener(
                     let is_h2 = alpn == Some(b"h2");
 
                     let idle_state = Arc::new(IdleState::new());
-                    let splices = if is_h2 {
-                        None
-                    } else {
-                        Some(SpliceTrackerHandle::new(SpliceTracker::new(
-                            idle_state.clone(),
-                            Some(in_flight.clone()),
-                        )))
-                    };
+                    let splices = SpliceTrackerHandle::new(SpliceTracker::new(
+                        idle_state.clone(),
+                        Some(in_flight.clone()),
+                    ));
 
                     let svc = ConnectInfoService {
                         inner: router.into_service::<Incoming>(),
@@ -582,9 +578,9 @@ pub async fn serve_https_listener(
                             result = builder.serve_connection_with_upgrades(io, svc) => {
                                 if let Err(e) = result {
                                     if let Some(hyper_err) = e.downcast_ref::<hyper::Error>() {
-                                        if hyper_err.is_incomplete_message() {
-                                            return;
-                                        }
+                                    if hyper_err.is_incomplete_message() {
+                                        return;
+                                    }
                                     }
                                     error!(error = %e, "HTTPS connection error");
                                 }
@@ -597,13 +593,11 @@ pub async fn serve_https_listener(
                                 );
                             }
                         }
-
-                        drop(in_flight_guard);
-
-                        if let Some(splices) = &splices {
-                            splices.wait_until_idle().await;
-                        }
                     }
+
+                    drop(in_flight_guard);
+
+                    splices.wait_until_idle().await;
                 });
             }
             _ = shutdown_rx.changed() => {
@@ -662,7 +656,7 @@ pub async fn drain_upgraded_connections(
 struct ConnectInfoService<S> {
     inner: S,
     remote_addr: SocketAddr,
-    splices: Option<SpliceTrackerHandle>,
+    splices: SpliceTrackerHandle,
 }
 
 impl<S> Service<Request<Incoming>> for ConnectInfoService<S>
@@ -683,9 +677,7 @@ where
 
     fn call(&mut self, mut req: Request<Incoming>) -> Self::Future {
         req.extensions_mut().insert(ConnectInfo(self.remote_addr));
-        if let Some(splices) = &self.splices {
-            req.extensions_mut().insert(splices.clone());
-        }
+        req.extensions_mut().insert(self.splices.clone());
         self.inner.call(req)
     }
 }
@@ -1285,7 +1277,7 @@ mod tests {
         let in_flight = InFlightCounter::new();
         let handle = tokio::spawn(serve_https_listener(
             listener,
-            test_tls_acceptor(),
+            test_h2_tls_acceptor(),
             router,
             shutdown_rx,
             in_flight.clone(),
@@ -1401,6 +1393,209 @@ mod tests {
             .expect("acquire must succeed");
         drop(released);
         drop(shutdown_tx);
+        listener_task.abort();
+    }
+
+    fn test_h2_tls_acceptor() -> TlsAcceptor {
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        let mut params = rcgen::CertificateParams::new(vec!["test.local".to_string()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "test.local");
+        let key_pair = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key_pair).unwrap();
+        let cert_der = cert.der().clone();
+        let key_der = key_pair.serialize_der();
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+
+        let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], private_key)
+            .unwrap();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        TlsAcceptor::from(std::sync::Arc::new(config))
+    }
+
+    fn test_h2_client_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+        let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(std::sync::Arc::new(UnverifiedCert))
+            .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        std::sync::Arc::new(config)
+    }
+
+    async fn h2_recv_data(recv: &mut h2::RecvStream) -> Option<Vec<u8>> {
+        std::future::poll_fn(|cx| match recv.poll_data(cx) {
+            Poll::Ready(Some(Ok(bytes))) => {
+                let _ = recv.flow_control().release_capacity(bytes.len());
+                Poll::Ready(Some(Ok(bytes.to_vec())))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        })
+        .await
+        .transpose()
+        .expect("h2 data frame error")
+    }
+
+    #[tokio::test]
+    async fn h2_spliced_stream_survives_idle_and_keepalive_while_exchanging_frames() {
+        use tokio_rustls::TlsConnector;
+
+        let idle_timeout = Duration::from_millis(200);
+        let (upstream, upstream_echo) = spawn_ws_echo_upstream().await;
+        let router = ws_e2e_proxy_router(upstream);
+
+        let conn_sem = ConnectionSemaphore::new(1);
+        let (proxy_addr, in_flight, shutdown_tx, listener_task) =
+            ws_e2e_serve(router, conn_sem.clone(), idle_timeout).await;
+
+        let connector = TlsConnector::from(test_h2_client_tls_config());
+        let server_name =
+            rustls::pki_types::ServerName::try_from("test.local".to_string()).unwrap();
+
+        let tls_stream = loop {
+            let attempt = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            match connector.connect(server_name.clone(), attempt).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(&b"h2"[..]),
+            "test requires a real h2 connection"
+        );
+
+        let (mut sender, conn) = h2::client::handshake(tls_stream).await.expect("h2 handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req = hyper::http::Request::builder()
+            .method("CONNECT")
+            .uri("https://example.com/-/ws")
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(h2::ext::Protocol::from_static("websocket"));
+
+        let (resp_fut, mut send_stream) = sender
+            .send_request(req, false)
+            .expect("send extended");
+        let (parts, mut recv_stream) = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("extended CONNECT response timed out")
+            .expect("h2 stream error")
+            .into_parts();
+        assert_eq!(
+            parts.status,
+            hyper::http::StatusCode::OK,
+            "RFC 8441 successful CONNECT response must be 2xx"
+        );
+
+        send_stream
+            .send_data(hyper::body::Bytes::from_static(b"first-frame-0"), false)
+            .unwrap();
+        let first = tokio::time::timeout(Duration::from_secs(5), h2_recv_data(&mut recv_stream))
+            .await
+            .expect("first echo timed out")
+            .expect("h2 stream ended unexpectedly while waiting for echo");
+        assert_eq!(first, b"first-frame-0");
+
+        for i in 0..3u32 {
+            let payload = format!("echo-h2-{i}");
+            send_stream
+                .send_data(hyper::body::Bytes::copy_from_slice(payload.as_bytes()), false)
+                .unwrap();
+            let frame =
+                tokio::time::timeout(Duration::from_secs(2), h2_recv_data(&mut recv_stream))
+                    .await
+                    .expect("echo loop timed out")
+                    .expect("h2 stream ended unexpectedly during echo loop");
+            assert_eq!(frame, payload.as_bytes());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        send_stream
+            .send_data(hyper::body::Bytes::from_static(b"first-h2-frame-after-idle-window"), false)
+            .unwrap();
+        let idle_echo =
+            tokio::time::timeout(Duration::from_secs(5), h2_recv_data(&mut recv_stream))
+                .await
+                .expect("post-idle echo timed out")
+                .expect("h2 stream ended unexpectedly after idle echo");
+        assert_eq!(idle_echo, b"first-h2-frame-after-idle-window");
+
+        let total_idle_cycles = idle_timeout * 4;
+        tokio::time::sleep(total_idle_cycles).await;
+
+        send_stream
+            .send_data(hyper::body::Bytes::from_static(b"after-h2-idle-window"), false)
+            .unwrap();
+        let frame = tokio::time::timeout(Duration::from_secs(5), h2_recv_data(&mut recv_stream))
+            .await
+            .expect("post-idle-window echo timed out")
+            .expect("h2 stream ended unexpectedly after idle window");
+        assert_eq!(frame, b"after-h2-idle-window");
+
+        assert_eq!(
+            in_flight.count(),
+            1,
+            "the h2 connection carrying the spliced extended-CONNECT stream stays in flight (unlike h1, the dispatch future spans the whole stream lifetime)"
+        );
+        assert_eq!(
+            in_flight.upgraded_count(),
+            1,
+            "active spliced h2 stream must be counted under upgraded_connections"
+        );
+
+        let still_held = tokio::time::timeout(Duration::from_millis(250), conn_sem.acquire_owned()).await;
+        assert!(
+            still_held.is_err(),
+            "spliced h2 stream must keep its connection semaphore slot while open"
+        );
+
+        send_stream
+            .send_data(hyper::body::Bytes::new(), true)
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), upstream_echo)
+            .await
+            .expect("upstream echo should end after h2 client teardown")
+            .unwrap();
+
+        let released = tokio::time::timeout(Duration::from_secs(5), conn_sem.acquire_owned())
+            .await
+            .expect("permit must be released after h2 teardown")
+            .expect("acquire must succeed");
+        drop(released);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while in_flight.upgraded_count() > 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("upgraded counter must be released after h2 teardown");
+
+
+        drop(recv_stream);
+        drop(shutdown_tx);
+        drop(conn_task);
         listener_task.abort();
     }
 
