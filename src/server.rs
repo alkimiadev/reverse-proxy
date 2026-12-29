@@ -948,6 +948,7 @@ mod tests {
 
     #[tokio::test]
     async fn idle_watchdog_rechecks_after_short_sleep_when_partially_idle() {
+        let total_started = Instant::now();
         let state = Arc::new(IdleState::new());
         let timeout = Duration::from_millis(100);
 
@@ -958,9 +959,10 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert!(
-            elapsed >= Duration::from_millis(60),
-            "watchdog fired too soon after partial idle: {:?}",
-            elapsed
+            total_started.elapsed() >= timeout,
+            "watchdog fired before full timeout across partial idle: {:?} total after {:?} sleep",
+            elapsed,
+            Duration::from_millis(40)
         );
         assert!(
             elapsed < Duration::from_millis(200),
