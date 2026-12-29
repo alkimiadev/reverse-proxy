@@ -6,6 +6,7 @@ use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tracing::{error, warn};
 
+use super::cert_health::TlsCertHealth;
 use super::der;
 
 pub const DEFAULT_MAX_SERVED_CHAIN_CERTS: usize = 3;
@@ -68,17 +69,20 @@ pub(crate) struct ChainTrimmingCertResolver {
     inner: Arc<dyn ResolvesServerCert>,
     max_served_chain_certs: usize,
     cache: Mutex<Option<TrimCacheEntry>>,
+    cert_health: Option<Arc<TlsCertHealth>>,
 }
 
 impl ChainTrimmingCertResolver {
-    pub(crate) fn new(
+    pub(crate) fn with_cert_health(
         inner: Arc<dyn ResolvesServerCert>,
         max_served_chain_certs: usize,
+        cert_health: Option<Arc<TlsCertHealth>>,
     ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             max_served_chain_certs,
             cache: Mutex::new(None),
+            cert_health,
         })
     }
 }
@@ -98,6 +102,9 @@ impl ChainTrimmingCertResolver {
             if entry.input == fingerprint {
                 return Arc::clone(&entry.output);
             }
+        }
+        if let Some(cert_health) = &self.cert_health {
+            cert_health.record_leaf_expiry(&resolved.cert);
         }
         let trimmed = trim_served_chain(&resolved.cert, self.max_served_chain_certs);
         let output = if trimmed.len() == resolved.cert.len() {
@@ -525,6 +532,7 @@ mod tests {
             inner: Arc::new(NoopResolver),
             max_served_chain_certs: DEFAULT_MAX_SERVED_CHAIN_CERTS,
             cache: Mutex::new(None),
+            cert_health: None,
         };
         let out1 = wrapper.process_resolved(Arc::clone(&resolved));
         assert_eq!(out1.cert.len(), 3);

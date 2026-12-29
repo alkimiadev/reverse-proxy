@@ -206,16 +206,38 @@ The port is configurable via `health_check_port` in StaticConfig. Setting it
 to `0` disables the health check listener entirely.
 
 The admin HTTP endpoint's `status` command provides an additional health/status
-mechanism that returns process information:
+mechanism that returns process information plus TLS certificate / ACME renewal
+health:
 
 ```
 GET http://127.0.0.1:9900/admin/status
 Authorization: Bearer <admin-key>
 
-→ {"status": "ok", "uptime_secs": 1234, "sites": 2}
+→ {"status": "ok", "uptime_secs": 1234, "sites": 2,
+   "days_to_expiry": 42,
+   "last_acme_event": {"kind": "deployed_new_cert", "timestamp_secs": 1770000000},
+   "last_acme_error": null,
+   "renewal_active": true}
 ```
 
 Requires Bearer token authentication. See ADR-028 for details.
+
+### Certificate Expiry and ACME Renewal Fields
+
+The status response carries TLS health fields (review #013 W3 cheap
+mitigation) that let external monitoring alert on certificate-pipeline stalls
+without log scraping:
+
+| Field | Meaning |
+|-------|---------|
+| `days_to_expiry` | Days remaining until the **served leaf certificate's** `not_after`, or `null` until a leaf has been observed. Manual mode learns the leaf at startup certificate load; ACME mode learns it the first time the (trimming) resolver serves a certificate chain. A negative value means the certificate has expired. |
+| `last_acme_event` | Kind + unix timestamp of the last ACME event observed (e.g. `deployed_cached_cert`, `deployed_new_cert`, `cert_cache_store`, `account_cache_store`), or `null` in manual mode / before any event. |
+| `last_acme_error` | Kind + unix timestamp of the last ACME error observed (e.g. `order`, `cert_cache_load`, `new_cert_parse`), `null` when the ACME pipeline has not errored since startup. Persistent `order` errors appear here — a stalled pipeline is distinguishable from a healthy one. |
+| `renewal_active` | `true` while the ACME renewal stream is being polled. **`false` if the ACME renewal stream ended prematurely** (`state.next()` yielding `None`): this is an actionable state — renewal has stopped permanently and the process must be restarted, even though the proxy otherwise operates normally (an ERROR log is emitted at the same moment). In manual mode there is no renewal loop, so it is `false`. |
+
+When admin endpoints are disabled (empty `admin_key_path`), these fields are
+simply never served — the TLS layer keeps observing the leaf certificate
+regardless, and the health port returns 404 for `/admin/*` as usual.
 
 ### What It Checks
 
@@ -313,7 +335,7 @@ endpoints.
 | Method | Path | Description |
 |--------|------|-------------|
 | POST | `/admin/reload` | Trigger config reload. Returns `{"status": "ok"}` or `{"status": "error", "message": "..."}` |
-| GET | `/admin/status` | Return process info: `{"status": "ok", "uptime_secs": N, "sites": N}` |
+| GET | `/admin/status` | Return process info and TLS cert/ACME health: `{"status": "ok", "uptime_secs": N, "sites": N, "days_to_expiry": N, "last_acme_event": {...}, "last_acme_error": null, "renewal_active": true}` |
 | POST | `/admin/rotate-key` | Generate new random key, return it, replace stored hash |
 
 **Error responses**: Admin endpoint errors return generic messages — no

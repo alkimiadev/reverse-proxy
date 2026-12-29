@@ -22,6 +22,7 @@ use reverse_proxy::server::{
 };
 use reverse_proxy::shutdown::GracefulShutdown;
 use reverse_proxy::tls::acceptor::{setup_tls, TlsMode};
+use reverse_proxy::tls::cert_health::TlsCertHealth;
 use reverse_proxy::tls::redirect;
 
 fn notify_systemd_ready() {
@@ -124,6 +125,7 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
     };
 
     let start_time = Instant::now();
+    let cert_health = Arc::new(TlsCertHealth::new());
     let key_hash_arc = admin_auth.as_ref().map(|auth| {
         Arc::new(ArcSwap::from_pointee(auth.admin_key_hash))
     });
@@ -134,6 +136,7 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
             config_path: config_path.to_string(),
             start_time,
             key_hash: key_hash_arc.as_ref().unwrap().clone(),
+            cert_health: cert_health.clone(),
         })
     });
 
@@ -185,7 +188,12 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
 
     let mut tls_acceptors = Vec::new();
     for (listener_config, _) in &bound_listeners {
-        let tls_mode = setup_tls(&listener_config.tls, shutdown.clone()).context(format!(
+        let tls_mode = setup_tls(
+            &listener_config.tls,
+            shutdown.clone(),
+            cert_health.clone(),
+        )
+        .context(format!(
             "failed to setup TLS for listener {}",
             listener_config.bind_addr
         ))?;
