@@ -410,10 +410,7 @@ mod tests {
         let state = make_proxy_state(vec![SiteConfig {
             host: "example.com".to_string(),
             upstream: "127.0.0.1:8080".to_string(),
-            upstream_scheme: "http".to_string(),
-            upstream_connect_timeout_secs: 5,
-            upstream_request_timeout_secs: 60,
-            enable_websockets: false,
+            ..Default::default()
         }]);
         let router = proxy_router(state);
         let req = make_request_with_connect_info(
@@ -431,10 +428,7 @@ mod tests {
         let state = make_proxy_state(vec![SiteConfig {
             host: "example.com".to_string(),
             upstream: "127.0.0.1:8080".to_string(),
-            upstream_scheme: "http".to_string(),
-            upstream_connect_timeout_secs: 5,
-            upstream_request_timeout_secs: 60,
-            enable_websockets: false,
+            ..Default::default()
         }]);
         let router = proxy_router(state);
         let req = make_request_with_connect_info(
@@ -451,10 +445,8 @@ mod tests {
         SiteConfig {
             host: "example.com".to_string(),
             upstream: "127.0.0.1:8080".to_string(),
-            upstream_scheme: "http".to_string(),
-            upstream_connect_timeout_secs: 5,
-            upstream_request_timeout_secs: 60,
             enable_websockets,
+            ..Default::default()
         }
     }
 

@@ -681,10 +681,7 @@ fn make_site_config(upstream_addr: &str) -> SiteConfig {
     SiteConfig {
         host: "test.local".to_string(),
         upstream: upstream_addr.to_string(),
-        upstream_scheme: "http".to_string(),
-        upstream_connect_timeout_secs: 5,
-        upstream_request_timeout_secs: 60,
-        enable_websockets: false,
+        ..SiteConfig::default()
     }
 }
 
@@ -905,10 +902,7 @@ fn test_dynamic_config_with_limit(limit_bytes: u64) -> Arc<ArcSwap<DynamicConfig
     let sites = vec![SiteConfig {
         host: "test.local".to_string(),
         upstream: "127.0.0.1:8080".to_string(),
-        upstream_scheme: "http".to_string(),
-        upstream_connect_timeout_secs: 5,
-        upstream_request_timeout_secs: 60,
-        enable_websockets: false,
+        ..Default::default()
     }];
     let config = DynamicConfig::from_sites(
         sites,
@@ -1222,10 +1216,7 @@ mod idle_timeout_tests {
         let sites = vec![SiteConfig {
             host: "test.local".to_string(),
             upstream,
-            upstream_scheme: "http".to_string(),
-            upstream_connect_timeout_secs: 5,
-            upstream_request_timeout_secs: 60,
-            enable_websockets: false,
+            ..Default::default()
         }];
         let config = DynamicConfig::from_sites(
             sites,
@@ -1942,5 +1933,455 @@ mod chain_hygiene_tests {
         let addr = start_tls_server(server_config).await;
         let client = connect_tls(addr, make_client_config(&fixture.root_ye_anchor)).await;
         drop(client);
+mod hsts_tests {
+    use super::*;
+
+    const HSTS_HEADER: &str = "strict-transport-security";
+    const DEFAULT_RATE_LIMIT: RateLimitConfig = RateLimitConfig {
+        requests_per_second: 100,
+        burst: 100,
+    };
+
+    fn hsts_site(
+        host: &str,
+        upstream: &str,
+        max_age_secs: u64,
+        include_subdomains: bool,
+        preload: bool,
+    ) -> SiteConfig {
+        SiteConfig {
+            host: host.to_string(),
+            upstream: upstream.to_string(),
+            hsts_max_age_secs: max_age_secs,
+            hsts_include_subdomains: include_subdomains,
+            hsts_preload: preload,
+            ..SiteConfig::default()
+        }
+    }
+
+    async fn build_hsts_router(
+        sites: Vec<SiteConfig>,
+        rate_limit: RateLimitConfig,
+    ) -> (axum::Router, Arc<ArcSwap<DynamicConfig>>) {
+        let config = DynamicConfig::from_sites(
+            sites,
+            rate_limit,
+            BodyConfig {
+                limit_bytes: 104857600,
+            },
+        );
+        let config_arc = Arc::new(ArcSwap::from_pointee(config));
+        let proxy_state = Arc::new(reverse_proxy::proxy::ProxyState {
+            config: config_arc.clone(),
+            http_client: reverse_proxy::proxy::create_http_client(),
+            https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+            ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
+        });
+        let rate_limiter =
+            Arc::new(reverse_proxy::rate_limit::RateLimiter::new(config_arc.clone()));
+        let router =
+            reverse_proxy::proxy::build_router(proxy_state, config_arc.clone(), rate_limiter);
+        (router, config_arc)
+    }
+
+    async fn build_hsts_router_with_upstream(
+        sites: Vec<SiteConfig>,
+        rate_limit: RateLimitConfig,
+    ) -> (
+        axum::Router,
+        Arc<ArcSwap<DynamicConfig>>,
+        helpers::http_test_helper::TestUpstream,
+    ) {
+        let upstream = helpers::http_test_helper::TestUpstream::spawn_ok().await;
+        let upstream_addr = format!("127.0.0.1:{}", upstream.addr.port());
+        let sites = sites
+            .into_iter()
+            .map(|mut s| {
+                if !s.upstream.contains(':') {
+                    s.upstream = upstream_addr.clone();
+                }
+                s
+            })
+            .collect();
+        let (router, config_arc) = build_hsts_router(sites, rate_limit).await;
+        (router, config_arc, upstream)
+    }
+
+    fn proxy_request(host: &str, path: &str) -> axum::http::Request<axum::body::Body> {
+        let mut req = axum::http::Request::builder()
+            .method("GET")
+            .uri(path)
+            .header("host", host)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(
+            std::net::SocketAddr::from(([127, 0, 0, 1], 54324)),
+        ));
+        req
+    }
+
+    #[tokio::test]
+    async fn upstream_response_no_hsts_by_default() {
+        let (router, _config, upstream) =
+            build_hsts_router_with_upstream(vec![make_site_config("placeholder")], DEFAULT_RATE_LIMIT)
+                .await;
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(resp.headers().get(HSTS_HEADER).is_none());
+
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn upstream_response_hsts_max_age_only() {
+        let (router, _config, upstream) = build_hsts_router_with_upstream(
+            vec![hsts_site("test.local", "placeholder", 86400, false, false)],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=86400"
+        );
+
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn upstream_response_hsts_full_form_with_flags() {
+        let (router, _config, upstream) = build_hsts_router_with_upstream(
+            vec![hsts_site("test.local", "placeholder", 15552000, true, true)],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=15552000; includeSubDomains; preload"
+        );
+
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn upstream_hsts_header_replaced_not_duplicated() {
+        let upstream = helpers::http_test_helper::TestUpstream::spawn(|| {
+            axum::Router::new().route(
+                "/",
+                axum::routing::get(|| async {
+                    ([("strict-transport-security", "max-age=999999999")], "ok")
+                }),
+            )
+        })
+        .await;
+        let upstream_addr = format!("127.0.0.1:{}", upstream.addr.port());
+
+        let (router, _config) = build_hsts_router(
+            vec![hsts_site("test.local", &upstream_addr, 3600, false, false)],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        let values: Vec<_> = resp
+            .headers()
+            .get_all(HSTS_HEADER)
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(values, vec!["max-age=3600"]);
+
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn proxy_generated_404_unknown_subdomain_carries_hsts() {
+        let (router, _config) = build_hsts_router(
+            vec![hsts_site("test.hsts.local", "127.0.0.1:8080", 86400, true, false)],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let resp = router
+            .oneshot(proxy_request("unknown.test.hsts.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=86400; includeSubDomains"
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_generated_404_unrelated_host_no_hsts() {
+        let (router, _config) = build_hsts_router(
+            vec![hsts_site("test.hsts.local", "127.0.0.1:8080", 86400, true, false)],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let resp = router
+            .oneshot(proxy_request("unrelated.host", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_FOUND);
+        assert!(resp.headers().get(HSTS_HEADER).is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_generated_429_carries_hsts() {
+        let upstream = helpers::http_test_helper::TestUpstream::spawn_ok().await;
+        let upstream_addr = format!("127.0.0.1:{}", upstream.addr.port());
+
+        let (router, _config) = build_hsts_router(
+            vec![hsts_site("test.local", &upstream_addr, 86400, false, false)],
+            RateLimitConfig {
+                requests_per_second: 10,
+                burst: 1,
+            },
+        )
+        .await;
+
+        let resp = router
+            .clone()
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(resp.headers().get(HSTS_HEADER).is_some());
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=86400"
+        );
+
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn proxy_generated_502_carries_hsts() {
+        let (router, _config) = build_hsts_router(
+            vec![hsts_site("test.local", "127.0.0.1:9", 86400, false, false)],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=86400"
+        );
+    }
+
+    #[tokio::test]
+    async fn upgrade_refusal_response_carries_hsts() {
+        let (router, _config) = build_hsts_router(
+            vec![SiteConfig {
+                enable_websockets: true,
+                ..hsts_site("test.local", "127.0.0.1:8080", 86400, false, false)
+            }],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let mut req = proxy_request("test.local", "/-/ws");
+        req.headers_mut()
+            .insert(axum::http::header::CONNECTION, "upgrade".parse().unwrap());
+        req.headers_mut()
+            .insert(axum::http::header::UPGRADE, "websocket".parse().unwrap());
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=86400"
+        );
+    }
+
+    #[tokio::test]
+    async fn hot_reload_applies_hsts_without_restart() {
+        let (router, config_arc, upstream) =
+            build_hsts_router_with_upstream(vec![make_site_config("placeholder")], DEFAULT_RATE_LIMIT)
+                .await;
+
+        let resp = router
+            .clone()
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(resp.headers().get(HSTS_HEADER).is_none());
+
+        let upstream_addr = format!("127.0.0.1:{}", upstream.addr.port());
+        let new_config = DynamicConfig::from_sites(
+            vec![hsts_site("test.local", &upstream_addr, 86400, true, false)],
+            DEFAULT_RATE_LIMIT,
+            BodyConfig {
+                limit_bytes: 104857600,
+            },
+        );
+        config_arc.store(Arc::new(new_config));
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=86400; includeSubDomains"
+        );
+
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn hot_reload_disabling_hsts_removes_header() {
+        let (router, config_arc, upstream) = build_hsts_router_with_upstream(
+            vec![hsts_site("test.local", "placeholder", 86400, false, false)],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let upstream_addr = format!("127.0.0.1:{}", upstream.addr.port());
+        let new_config = DynamicConfig::from_sites(
+            vec![make_site_config(&upstream_addr)],
+            DEFAULT_RATE_LIMIT,
+            BodyConfig {
+                limit_bytes: 104857600,
+            },
+        );
+        config_arc.store(Arc::new(new_config));
+
+        let resp = router
+            .oneshot(proxy_request("test.local", "/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::OK);
+        assert!(resp.headers().get(HSTS_HEADER).is_none());
+
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn http_redirect_listener_emits_no_hsts() {
+        let config = make_redirect_listener_config("127.0.0.1", 0, 443);
+        let (addr, handle) = reverse_proxy::tls::redirect::start_http_redirect_listener(&config)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/", addr.port()))
+            .header("Host", "example.com")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::MOVED_PERMANENTLY);
+        assert!(resp.headers().get(HSTS_HEADER).is_none());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn plaintext_health_endpoint_emits_no_hsts() {
+        let (addr, handle) = reverse_proxy::health::start_health_check_listener(0, None, None)
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/health", addr.port()))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.headers().get(HSTS_HEADER).is_none());
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn plaintext_admin_endpoint_emits_no_hsts() {
+        use reverse_proxy::admin::auth::load_admin_key;
+
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("admin-key");
+        std::fs::write(&key_path, "hsts-admin-key").unwrap();
+        let key_hash = load_admin_key(key_path.to_str().unwrap()).unwrap().unwrap();
+        let key_hash_arc = Arc::new(ArcSwap::from_pointee(key_hash));
+
+        let config_arc = Arc::new(ArcSwap::from_pointee(
+            reverse_proxy::config::test_fixtures::test_dynamic_config(),
+        ));
+        let static_config = reverse_proxy::config::test_fixtures::test_static_config();
+        let reload_handle = Arc::new(reverse_proxy::config::ConfigReloadHandle::new(
+            config_arc,
+            static_config,
+            false,
+        ));
+
+        let admin_state = Arc::new(reverse_proxy::admin::handler::AdminState {
+            reload_handle,
+            config_path: dir.path().join("config.toml").to_string_lossy().to_string(),
+            start_time: std::time::Instant::now(),
+            key_hash: key_hash_arc.clone(),
+        });
+
+        let (addr, handle) = reverse_proxy::health::start_health_check_listener(
+            0,
+            Some(admin_state),
+            Some(key_hash_arc),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/admin/status", addr.port()))
+            .header("Authorization", "Bearer hsts-admin-key")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert!(resp.headers().get(HSTS_HEADER).is_none());
+
+        handle.abort();
     }
 }

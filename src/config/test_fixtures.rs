@@ -35,10 +35,7 @@ pub fn test_dynamic_config() -> DynamicConfig {
         vec![SiteConfig {
             host: "test.local".to_string(),
             upstream: "127.0.0.1:8080".to_string(),
-            upstream_scheme: "http".to_string(),
-            upstream_connect_timeout_secs: 5,
-            upstream_request_timeout_secs: 60,
-            enable_websockets: false,
+            ..SiteConfig::default()
         }],
         RateLimitConfig {
             requests_per_second: 10,
@@ -48,6 +45,23 @@ pub fn test_dynamic_config() -> DynamicConfig {
             limit_bytes: 104857600,
         },
     )
+}
+
+pub fn test_site_config_with_hsts(
+    host: &str,
+    upstream: &str,
+    max_age_secs: u64,
+    include_subdomains: bool,
+    preload: bool,
+) -> SiteConfig {
+    SiteConfig {
+        host: host.to_string(),
+        upstream: upstream.to_string(),
+        hsts_max_age_secs: max_age_secs,
+        hsts_include_subdomains: include_subdomains,
+        hsts_preload: preload,
+        ..SiteConfig::default()
+    }
 }
 
 #[cfg(test)]

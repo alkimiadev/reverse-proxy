@@ -105,6 +105,8 @@ pub enum ValidationError {
         soft_limit: u64,
         reserved: u64,
     },
+    #[error("site '{host}': hsts_preload requires hsts_max_age_secs > 0")]
+    HstsPreloadRequiresMaxAge { host: String },
 }
 
 pub fn validate(
@@ -329,6 +331,14 @@ pub fn validate(
         errors.push(ValidationError::BodyLimitBytesZero { value: 0 });
     }
 
+    for site in &dynamic_config.sites {
+        if site.hsts_preload && site.hsts_max_age_secs == 0 {
+            errors.push(ValidationError::HstsPreloadRequiresMaxAge {
+                host: site.host.clone(),
+            });
+        }
+    }
+
     if !static_config.admin_key_path.is_empty() {
         let path = static_config.admin_key_path.as_str();
         if !path.starts_with('/') {
@@ -468,10 +478,7 @@ mod tests {
             vec![SiteConfig {
                 host: "test.local".to_string(),
                 upstream: "127.0.0.1:8080".to_string(),
-                upstream_scheme: "http".to_string(),
-                upstream_connect_timeout_secs: 5,
-                upstream_request_timeout_secs: 60,
-                enable_websockets: false,
+                ..Default::default()
             }],
             RateLimitConfig {
                 requests_per_second: 10,
@@ -740,10 +747,7 @@ mod tests {
                 sites: vec![SiteConfig {
                     host: "test.local".to_string(),
                     upstream: "127.0.0.1:8080".to_string(),
-                    upstream_scheme: "http".to_string(),
-                    upstream_connect_timeout_secs: 5,
-                    upstream_request_timeout_secs: 60,
-                    enable_websockets: false,
+                    ..Default::default()
                 }],
             },
             ListenerConfig {
@@ -754,10 +758,7 @@ mod tests {
                 sites: vec![SiteConfig {
                     host: "test.local".to_string(),
                     upstream: "127.0.0.1:9090".to_string(),
-                    upstream_scheme: "http".to_string(),
-                    upstream_connect_timeout_secs: 5,
-                    upstream_request_timeout_secs: 60,
-                    enable_websockets: false,
+                    ..Default::default()
                 }],
             },
         ];
@@ -1179,10 +1180,7 @@ mod tests {
             vec![SiteConfig {
                 host: "test.local".to_string(),
                 upstream: "127.0.0.1:8080".to_string(),
-                upstream_scheme: "http".to_string(),
-                upstream_connect_timeout_secs: 5,
-                upstream_request_timeout_secs: 60,
-                enable_websockets: false,
+                ..Default::default()
             }],
             make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
         );
@@ -1321,10 +1319,7 @@ mod tests {
             vec![SiteConfig {
                 host: "test.local".to_string(),
                 upstream: "127.0.0.1:8080".to_string(),
-                upstream_scheme: "http".to_string(),
-                upstream_connect_timeout_secs: 5,
-                upstream_request_timeout_secs: 60,
-                enable_websockets: false,
+                ..Default::default()
             }],
             make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
         );
@@ -1352,10 +1347,7 @@ mod tests {
             vec![SiteConfig {
                 host: "test.local".to_string(),
                 upstream: "127.0.0.1:8080".to_string(),
-                upstream_scheme: "http".to_string(),
-                upstream_connect_timeout_secs: 5,
-                upstream_request_timeout_secs: 60,
-                enable_websockets: false,
+                ..Default::default()
             }],
             make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
         );
@@ -1590,10 +1582,7 @@ mod tests {
                     sites: vec![SiteConfig {
                         host: "test.local".to_string(),
                         upstream: "127.0.0.1:8080".to_string(),
-                        upstream_scheme: "http".to_string(),
-                        upstream_connect_timeout_secs: 5,
-                        upstream_request_timeout_secs: 60,
-                        enable_websockets: false,
+                        ..Default::default()
                     }],
                 },
                 ListenerConfig {
@@ -1604,10 +1593,7 @@ mod tests {
                     sites: vec![SiteConfig {
                         host: "other.example.com".to_string(),
                         upstream: "127.0.0.1:9090".to_string(),
-                        upstream_scheme: "http".to_string(),
-                        upstream_connect_timeout_secs: 5,
-                        upstream_request_timeout_secs: 60,
-                        enable_websockets: false,
+                        ..Default::default()
                     }],
                 },
                 ListenerConfig {
@@ -1618,10 +1604,7 @@ mod tests {
                     sites: vec![SiteConfig {
                         host: "uncovered.example.com".to_string(),
                         upstream: "127.0.0.1:9091".to_string(),
-                        upstream_scheme: "http".to_string(),
-                        upstream_connect_timeout_secs: 5,
-                        upstream_request_timeout_secs: 60,
-                        enable_websockets: false,
+                        ..Default::default()
                     }],
                 },
             ],
@@ -1703,5 +1686,107 @@ mod tests {
         assert!(!errors
             .iter()
             .any(|e| matches!(e, ValidationError::AcmeSiteHostUncovered { .. })));
+    }
+
+    #[test]
+    fn rule26_hsts_preload_without_max_age_rejected() {
+        let config = valid_static_config();
+        let mut dynamic = valid_dynamic_config();
+        dynamic.sites[0].hsts_preload = true;
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        let hsts_errors: Vec<_> = errors
+            .iter()
+            .filter(|e| matches!(e, ValidationError::HstsPreloadRequiresMaxAge { .. }))
+            .collect();
+        assert_eq!(hsts_errors.len(), 1);
+        let msg = hsts_errors[0].to_string();
+        assert!(msg.contains("test.local"), "message: {msg}");
+        assert!(msg.contains("hsts_max_age_secs"), "message: {msg}");
+    }
+
+    #[test]
+    fn rule26_hsts_preload_with_max_age_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = make_static_with_sites(
+            vec![],
+            make_manual_tls(
+                &write_temp_cert(dir.path(), "cert.pem"),
+                &write_temp_cert(dir.path(), "key.pem"),
+            ),
+        );
+        let mut dynamic = valid_dynamic_config();
+        dynamic.sites[0].hsts_max_age_secs = 15552000;
+        dynamic.sites[0].hsts_include_subdomains = true;
+        dynamic.sites[0].hsts_preload = true;
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rule26_hsts_preload_with_max_age_zero_rejected() {
+        let config = valid_static_config();
+        let mut dynamic = valid_dynamic_config();
+        dynamic.sites[0].hsts_max_age_secs = 0;
+        dynamic.sites[0].hsts_preload = true;
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert!(errors
+            .iter()
+            .any(|e| matches!(e, ValidationError::HstsPreloadRequiresMaxAge { .. })));
+    }
+
+    #[test]
+    fn rule26_hsts_enabled_without_flags_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = make_static_with_sites(
+            vec![],
+            make_manual_tls(
+                &write_temp_cert(dir.path(), "cert.pem"),
+                &write_temp_cert(dir.path(), "key.pem"),
+            ),
+        );
+        let mut dynamic = valid_dynamic_config();
+        dynamic.sites[0].hsts_max_age_secs = 86400;
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_ok());
+    }
+
+    #[test]
+    fn rule26_hsts_absent_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = make_static_with_sites(
+            vec![],
+            make_manual_tls(
+                &write_temp_cert(dir.path(), "cert.pem"),
+                &write_temp_cert(dir.path(), "key.pem"),
+            ),
+        );
+        let dynamic = valid_dynamic_config();
+        assert_eq!(dynamic.sites[0].hsts_max_age_secs, 0);
+        assert!(!dynamic.sites[0].hsts_include_subdomains);
+        assert!(!dynamic.sites[0].hsts_preload);
+        let result = validate(&config, &dynamic, false);
+        assert!(result.is_ok());
+    }
+
+    fn write_temp_cert(dir: &Path, name: &str) -> String {
+        let path = dir.join(name);
+        fs::write(&path, "placeholder")
+            .map_err(|e| panic!("failed to write {}: {e}", path.display()))
+            .ok();
+        path.to_string_lossy().to_string()
+    }
+
+    #[test]
+    fn rule26_hsts_negative_max_age_rejected_by_toml_parser() {
+        let site_result = toml::from_str::<SiteConfig>(
+            r#"host = "test.local"
+upstream = "127.0.0.1:8080"
+hsts_max_age_secs = -1"#,
+        );
+        assert!(site_result.is_err());
     }
 }

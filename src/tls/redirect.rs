@@ -122,6 +122,39 @@ pub async fn start_http_redirect_listener(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn redirect_listener_emits_location_without_hsts() {
+        let router = redirect_router(443);
+        let request = Request::builder()
+            .method("GET")
+            .uri("/")
+            .header(HOST, "example.com")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(
+            response.headers().get(LOCATION).unwrap(),
+            "https://example.com/"
+        );
+        assert!(response.headers().get("strict-transport-security").is_none());
+    }
+
+    #[tokio::test]
+    async fn redirect_listener_acme_challenge_404_without_hsts() {
+        let router = redirect_router(443);
+        let request = Request::builder()
+            .method("GET")
+            .uri("/.well-known/acme-challenge/token123")
+            .header(HOST, "example.com")
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = router.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert!(response.headers().get("strict-transport-security").is_none());
+    }
 
     #[test]
     fn test_redirect_url_standard_443() {

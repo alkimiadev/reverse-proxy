@@ -164,6 +164,9 @@ connections immediately.
 | `upstream_connect_timeout_secs` | `u64` | TCP connect timeout in seconds (default: `5`; see ADR-015, ADR-017) |
 | `upstream_request_timeout_secs` | `u64` | Full request timeout in seconds (default: `60`; see ADR-015, ADR-017) |
 | `enable_websockets` | `bool` | Websocket / 101-upgrade handling for this site (default: `false`; see note below) |
+| `hsts_max_age_secs` | `u64` | HSTS `max-age` in seconds for this site (default: `0` = HSTS disabled; see HSTS note below) |
+| `hsts_include_subdomains` | `bool` | Append `includeSubDomains` to the site's HSTS header (default: `false`; see HSTS note below) |
+| `hsts_preload` | `bool` | Append `preload` to the site's HSTS header (default: `false`; see HSTS note below) |
 
 **Note on `enable_websockets`**: This field is per-site (in `SiteConfig`,
 hot-reloadable) rather than a global static flag because websocket passthrough
@@ -179,6 +182,56 @@ extended CONNECT) receive a clean refusal built by `refuse_upgrade()` —
 `CONNECT` — plus a coalesced WARN (`UPGRADE_REFUSED`, one per host+path per
 minute) alongside the usual per-request REQUEST log line. When the h1/h2
 upgrade cores land, `true` will switch these requests to passthrough instead.
+
+**Note on HSTS (`hsts_max_age_secs`, `hsts_include_subdomains`, `hsts_preload`)**:
+These per-site fields (in `SiteConfig`, hot-reloadable) control the
+`Strict-Transport-Security` response header injected by the proxy-router
+response middleware (`src/proxy/hsts.rs`). The fields live in dynamic config,
+so HSTS can be enabled, tuned (e.g. raised from a rollout max-age to the final
+value), or disabled without restarting; `ConfigReloadHandle::reload` validates
+and swaps the whole `DynamicConfig` atomically.
+
+- **Injection point**: the middleware runs on the axum proxy router, so
+  HSTS is set on every response for the matched host, not just upstream 200s —
+  proxy-generated 404 (unknown host under an `includeSubDomains` parent),
+  429 (rate limit), 5xx (`ProxyError::into_response`), and websocket-upgrade
+  refusals also carry the header. Only response headers are touched (no body
+  buffering), so streaming responses are unaffected.
+- **Edge-proxy semantics**: any `Strict-Transport-Security` header received
+  from an upstream is removed before our value is injected — replace, never
+  append, mirroring the X-Forwarded-For edge model. When a site has
+  `hsts_max_age_secs = 0` (or absent), no HSTS header is emitted at all and
+  upstream HSTS headers are stripped.
+- **Unknown-host matching**: for a `Host` that is not in the routing table,
+  the policy of the most specific configured site with
+  `hsts_include_subdomains = true` whose host is a parent domain of the
+  request host applies (RFC 6797 `includeSubDomains` semantics). Unrelated
+  unknown hosts get no HSTS header.
+- **Format**: a single header, `max-age=<N>`, plus `; includeSubDomains` and
+  `; preload` when the corresponding flags are set. Preload-list eligibility
+  additionally requires `includeSubDomains` (required by the HSTS preload
+  list rules) — this pairing is documented but not enforced by validation;
+  only "`hsts_preload` without a positive `hsts_max_age_secs`" is a
+  validation error. Negative `max-age` cannot occur: the field is `u64` and a
+  negative TOML value is rejected at parse time.
+- **Scope guards**: HSTS is never sent over plaintext. It is only wired into
+  the HTTPS proxy router — the HTTP→HTTPS redirect listener
+  (`src/tls/redirect.rs`) and the plaintext localhost health/admin listener
+  (`src/health.rs`) never emit the header.
+- **Sticky-risk warning (`hsts_include_subdomains`)**: flipping
+  `includeSubDomains` on affects every sibling hostname under the same parent
+  domain that browsers will then refuse to serve over HTTP, and HSTS state is
+  sticky client-side for the full max-age — once enabled with a long max-age,
+  rolling it back for real users is slow (they keep the policy until the old
+  max-age elapses or they clear HSTS state). Confirm the domain scope before
+  enabling; treat this as an operator-confirmed default (`false`).
+- **Staged rollout (recommended)**: set a short max-age first, e.g.
+  `hsts_max_age_secs = 86400` (1 day), observe traffic and error rates for at
+  least that long, and only then raise it — the CertH A+ threshold requires a
+  `max-age` of ≥ `15552000` (180 days). Browsers honor the larger max-age on
+  every subsequent response, so raising is instant; but a too-long max-age
+  applied too early is sticky (see above). Disable (`0`/absent) only if
+  something breaks, then restart the rollout from a short value.
 
 Sites are defined per listener in the `[[listeners]]` entries for organizational
 purposes, but at runtime they are collected into a single global routing table
@@ -217,6 +270,9 @@ Phase 2.
 | `sites[].upstream_connect_timeout_secs` | `u64` | `5` | No |
 | `sites[].upstream_request_timeout_secs` | `u64` | `60` | No |
 | `sites[].enable_websockets` | `bool` | `false` | No |
+| `sites[].hsts_max_age_secs` | `u64` | `0` (disabled) | No |
+| `sites[].hsts_include_subdomains` | `bool` | `false` | No |
+| `sites[].hsts_preload` | `bool` | `false` | No |
 | `rate_limit.requests_per_second` | `u32` | — | Yes |
 | `rate_limit.burst` | `u32` | — | Yes |
 | `body.limit_bytes` | `u64` | — | Yes |
@@ -369,6 +425,9 @@ upstream_scheme = "http"
 # upstream_connect_timeout_secs = 5    # Default: 5s
 # upstream_request_timeout_secs = 60    # Default: 60s
 # enable_websockets = false             # Websocket upgrade handling (default: false)
+# hsts_max_age_secs = 0                 # HSTS max-age (default: 0 = disabled; staged rollout: 86400 → ≥15552000 for A+)
+# hsts_include_subdomains = false       # includeSubDomains (sticky — hard to roll back, see HSTS note)
+# hsts_preload = false                  # preload (requires includeSubDomains per preload-list rules)
 
 # Listener 2: alk.dev on its own IP with a manual certificate
 [[listeners]]
@@ -512,6 +571,14 @@ On startup, the config is validated:
     the leaf + intermediates shape of a real CA chain; trust anchors are already
     dropped before the cap applies, so raising it should rarely be necessary
     (review #013 W1 / task `tls/chain-hygiene`).
+27. `hsts_max_age_secs` must be ≥ 0 (enforced by the `u64` type — negative
+    values are rejected by TOML deserialization). `hsts_preload = true`
+    requires `hsts_max_age_secs > 0` (review #013 C1). Enabling `preload`
+    also requires `includeSubDomains` per the HSTS preload-list rules —
+    documented pairing, not enforced by validation (see the HSTS note in the
+    `SiteConfig` section above). HSTS is hot-reloadable: the fields live in
+    dynamic config and apply on reload without a restart (staged rollout
+    guidance in the `SiteConfig` section).
 
 On SIGHUP reload, the same validation applies. If the new config fails
 validation, the reload is rejected and the old config remains active. An error
