@@ -8,6 +8,8 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use rustls::version::{TLS12, TLS13};
 use rustls::ServerConfig;
 use rustls::SupportedCipherSuite;
+
+use super::chain::{check_leaf_expiry, trim_served_chain, validate_manual_bundle};
 static RESTRICTED_CIPHER_SUITES: &[SupportedCipherSuite] = &[
     cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
     cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
@@ -35,6 +37,8 @@ pub fn load_certs(path: &str) -> Result<Vec<CertificateDer<'static>>> {
     if certs.is_empty() {
         bail!("no certificates found in {path}");
     }
+    validate_manual_bundle(&certs, path)?;
+    check_leaf_expiry(&certs, path);
     Ok(certs)
 }
 
@@ -44,30 +48,37 @@ pub fn load_private_key(path: &str) -> Result<PrivateKeyDer<'static>> {
     Ok(key)
 }
 
-pub fn build_manual_server_config(cert_path: &str, key_path: &str) -> Result<ServerConfig> {
+pub fn build_manual_server_config(
+    cert_path: &str,
+    key_path: &str,
+    max_served_chain_certs: usize,
+) -> Result<ServerConfig> {
     let certs = load_certs(cert_path)?;
     let key = load_private_key(key_path)?;
 
-    build_server_config(certs, key)
+    build_server_config(certs, key, max_served_chain_certs)
 }
 
 pub fn build_manual_server_config_from_certs(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+    max_served_chain_certs: usize,
 ) -> Result<ServerConfig> {
-    build_server_config(certs, key)
+    build_server_config(certs, key, max_served_chain_certs)
 }
 
 fn build_server_config(
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
+    max_served_chain_certs: usize,
 ) -> Result<ServerConfig> {
+    let trimmed = trim_served_chain(&certs, max_served_chain_certs);
     let provider = crypto_provider();
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&TLS12, &TLS13])
         .with_context(|| "failed to set protocol versions")?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
+        .with_single_cert(trimmed, key)
         .with_context(|| "failed to configure certificate/key pair")?;
 
     let mut config = config;
@@ -79,8 +90,12 @@ fn build_server_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rcgen::{CertificateParams, IsCa, KeyPair};
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, KeyPair,
+    };
     use rustls::pki_types::PrivatePkcs8KeyDer;
+
+    use crate::tls::chain::DEFAULT_MAX_SERVED_CHAIN_CERTS;
 
     fn generate_test_cert(domain: &str) -> (Vec<CertificateDer<'static>>, PrivateKeyDer<'static>) {
         let mut params =
@@ -150,9 +165,12 @@ mod tests {
         let key_path = dir.path().join("key.pem");
         std::fs::write(&cert_path, &cert_pem).unwrap();
         std::fs::write(&key_path, &key_pem).unwrap();
-        let config =
-            build_manual_server_config(cert_path.to_str().unwrap(), key_path.to_str().unwrap())
-                .unwrap();
+        let config = build_manual_server_config(
+            cert_path.to_str().unwrap(),
+            key_path.to_str().unwrap(),
+            DEFAULT_MAX_SERVED_CHAIN_CERTS,
+        )
+        .unwrap();
         assert!(!config.ignore_client_order);
     }
 
@@ -234,5 +252,68 @@ mod tests {
     fn test_load_private_key_nonexistent_file() {
         let result = load_private_key("/nonexistent/path/key.pem");
         assert!(result.is_err());
+    }
+
+    fn generate_ca_and_leaf_pem() -> (String, String) {
+        let ca_key = KeyPair::generate().expect("key");
+        let mut ca_params =
+            CertificateParams::new(vec!["ca.example.invalid".to_string()]).expect("params");
+        ca_params.distinguished_name = DistinguishedName::new();
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "Test CA");
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let ca_cert = ca_params.self_signed(&ca_key).expect("ca cert");
+
+        let leaf_key = KeyPair::generate().expect("key");
+        let mut leaf_params =
+            CertificateParams::new(vec!["test.local".to_string()]).expect("params");
+        leaf_params.distinguished_name = DistinguishedName::new();
+        leaf_params
+            .distinguished_name
+            .push(DnType::CommonName, "test.local");
+        leaf_params.is_ca = IsCa::NoCa;
+        let leaf_cert = leaf_params
+            .signed_by(&leaf_key, &ca_cert, &ca_key)
+            .expect("leaf");
+        (
+            format!("{}{}", ca_cert.pem(), leaf_cert.pem()),
+            ca_key.serialize_pem(),
+        )
+    }
+
+    #[test]
+    fn test_load_certs_rejects_ca_first_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bundle, _) = generate_ca_and_leaf_pem();
+        let cert_path = dir.path().join("bundle.pem");
+        std::fs::write(&cert_path, bundle).unwrap();
+        let result = load_certs(cert_path.to_str().unwrap());
+        let err = result.expect_err("CA-first bundle must be rejected");
+        assert!(err.to_string().contains("CA certificate"));
+        assert!(err.to_string().contains("leaf-first"));
+    }
+
+    #[test]
+    fn test_load_certs_accepts_leaf_first_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bundle, _) = generate_ca_and_leaf_pem();
+        let (ca_pem, rest) = bundle.split_at(bundle.find("-----END CERTIFICATE-----").unwrap() + "-----END CERTIFICATE-----".len());
+        let cert_path = dir.path().join("bundle.pem");
+        std::fs::write(&cert_path, format!("{rest}{ca_pem}")).unwrap();
+        let certs = load_certs(cert_path.to_str().unwrap()).unwrap();
+        assert_eq!(certs.len(), 2);
+    }
+
+    #[test]
+    fn test_build_manual_server_config_from_certs_default() {
+        let (certs, key) = generate_test_cert("test.example.com");
+        let config = build_manual_server_config_from_certs(
+            certs,
+            key,
+            DEFAULT_MAX_SERVED_CHAIN_CERTS,
+        )
+        .unwrap();
+        assert!(!config.ignore_client_order);
     }
 }

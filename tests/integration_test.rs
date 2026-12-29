@@ -346,6 +346,7 @@ fn make_redirect_listener_config(
             acme_cache_dir: String::new(),
             acme_directory: "production".to_string(),
             acme_contact: String::new(),
+            max_served_chain_certs: 3,
             cert_path: String::new(),
             key_path: String::new(),
         },
@@ -1205,6 +1206,7 @@ mod idle_timeout_tests {
         let server_config = reverse_proxy::tls::config::build_manual_server_config_from_certs(
             vec![cert_der],
             private_key,
+            reverse_proxy::tls::chain::DEFAULT_MAX_SERVED_CHAIN_CERTS,
         )
         .unwrap();
         TlsAcceptor::from(Arc::new(server_config))
@@ -1723,5 +1725,222 @@ mod idle_timeout_tests {
         drop(tls1);
         drop(tls3);
         let _ = upstream.shutdown_tx.send(());
+    }
+}
+
+mod chain_hygiene_tests {
+    use super::helpers::chain_fixture;
+    use super::helpers::log_capture::capture_events;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::{rustls};
+
+    use reverse_proxy::tls::chain::{trim_served_chain, DEFAULT_MAX_SERVED_CHAIN_CERTS};
+    use reverse_proxy::tls::config::{build_manual_server_config_from_certs, load_certs};
+
+    #[test]
+    fn trim_on_diagnostic_chain_drops_self_signed_root_keeps_cross_signed() {
+        let fixture = chain_fixture::generate_diagnostic_chain();
+        let trimmed = trim_served_chain(&fixture.chain, DEFAULT_MAX_SERVED_CHAIN_CERTS);
+        assert_eq!(trimmed.len(), 3);
+        assert_eq!(trimmed[0], fixture.chain[0]);
+        assert_eq!(trimmed[1], fixture.chain[1]);
+        assert_eq!(trimmed[2], fixture.chain[2]);
+    }
+
+    #[test]
+    fn trim_respects_max_served_chain_certs_knob() {
+        let fixture = chain_fixture::generate_diagnostic_chain();
+        let trimmed = trim_served_chain(&fixture.chain, 2);
+        assert_eq!(trimmed.len(), 2);
+        assert_eq!(trimmed[0], fixture.chain[0]);
+        assert_eq!(trimmed[1], fixture.chain[1]);
+    }
+
+    #[test]
+    fn trim_truncation_always_warns_with_counts() {
+        let fixture = chain_fixture::generate_diagnostic_chain();
+        let events = capture_events(|| {
+            let trimmed = trim_served_chain(&fixture.chain, 2);
+            assert_eq!(trimmed.len(), 2);
+        });
+        let warn = events
+            .iter()
+            .find(
+                |e| e.level == "WARN" && e.field_value("rule") == "max_served_chain_certs truncation",
+            )
+            .expect("truncation WARN expected");
+        assert_eq!(warn.field_value("dropped"), "1");
+        assert_eq!(warn.field_value("max_served_chain_certs"), "2");
+        assert!(events.iter().any(
+            |e| e.level == "WARN" && e.field_value("rule") == "self-signed trailing trust-anchor"
+        ));
+    }
+
+    #[test]
+    fn load_certs_rejects_ca_first_bundle_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bundle, _key) = chain_fixture::generate_ca_and_leaf_pem();
+        let cut =
+            bundle.find("-----END CERTIFICATE-----").unwrap() + "-----END CERTIFICATE-----".len();
+        let (leaf_pem, ca_pem) = bundle.split_at(cut);
+        let cert_path = dir.path().join("bundle-ca-first.pem");
+        std::fs::write(&cert_path, format!("{ca_pem}\n{leaf_pem}")).unwrap();
+        let err = load_certs(cert_path.to_str().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("CA certificate"));
+        assert!(err.to_string().contains("leaf-first"));
+    }
+
+    #[test]
+    fn load_certs_accepts_leaf_first_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bundle, _) = chain_fixture::generate_ca_and_leaf_pem();
+        let cert_path = dir.path().join("bundle-leaf-first.pem");
+        std::fs::write(&cert_path, bundle).unwrap();
+        let certs = load_certs(cert_path.to_str().unwrap()).unwrap();
+        assert_eq!(certs.len(), 2);
+    }
+
+    #[test]
+    fn load_certs_warns_when_bundle_exceeds_three_certs() {
+        let fixture = chain_fixture::generate_diagnostic_chain();
+        let dir = tempfile::tempdir().unwrap();
+        let cert_path = dir.path().join("bundle-4.pem");
+        std::fs::write(&cert_path, fixture.chain_pem).unwrap();
+        let events = capture_events(|| {
+            let certs = load_certs(cert_path.to_str().unwrap()).unwrap();
+            assert_eq!(certs.len(), 4);
+        });
+        assert!(events
+            .iter()
+            .any(|e| e.level == "WARN" && e.field_value("expected_max") == "3"));
+    }
+
+    #[test]
+    fn load_certs_logs_error_for_expired_leaf() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cert_pem, _key_pem) = chain_fixture::expired_leaf_pem();
+        let cert_path = dir.path().join("expired.pem");
+        std::fs::write(&cert_path, cert_pem).unwrap();
+        let events = capture_events(|| {
+            load_certs(cert_path.to_str().unwrap()).unwrap();
+        });
+        let err = events
+            .iter()
+            .find(|e| e.level == "ERROR")
+            .expect("ERROR expected");
+        assert!(err.field_value("path").contains("expired.pem"));
+    }
+
+    #[test]
+    fn load_certs_warns_when_leaf_expires_within_seven_days() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert_pem = chain_fixture::expiring_soon_leaf_pem();
+        let cert_path = dir.path().join("soon.pem");
+        std::fs::write(&cert_path, cert_pem).unwrap();
+        let events = capture_events(|| {
+            load_certs(cert_path.to_str().unwrap()).unwrap();
+        });
+        assert!(
+            events
+                .iter()
+                .any(|e| e.level == "WARN" && e.field_value("path").contains("soon.pem")),
+            "expected an expiry warning for the expiring-soon leaf, got {events:?}"
+        );
+    }
+
+    fn make_client_config(
+        anchor: &rustls::pki_types::CertificateDer<'static>,
+    ) -> Arc<rustls::ClientConfig> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(anchor.clone()).unwrap();
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        )
+    }
+
+    async fn start_tls_server(server_config: rustls::ServerConfig) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config));
+        tokio::spawn(async move {
+            loop {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        if let Ok(_tls) = acceptor.accept(stream).await {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    });
+                }
+            }
+        });
+        addr
+    }
+
+    async fn connect_tls(
+        addr: SocketAddr,
+        config: Arc<rustls::ClientConfig>,
+    ) -> tokio_rustls::client::TlsStream<TcpStream> {
+        let connector = tokio_rustls::TlsConnector::from(config);
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server_name = rustls::pki_types::ServerName::try_from("test.local".to_string()).unwrap();
+        connector.connect(server_name, stream).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn trimmed_chain_handshakes_with_client_anchored_on_second_root() {
+        let fixture = chain_fixture::generate_diagnostic_chain();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(fixture.leaf_key_der.clone()),
+        );
+        let server_config = build_manual_server_config_from_certs(
+            fixture.chain.clone(),
+            key,
+            DEFAULT_MAX_SERVED_CHAIN_CERTS,
+        )
+        .unwrap();
+        let addr = start_tls_server(server_config).await;
+        let client = connect_tls(addr, make_client_config(&fixture.root_x2_anchor)).await;
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn trimmed_chain_handshakes_with_client_anchored_on_le_root() {
+        let fixture = chain_fixture::generate_diagnostic_chain();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(fixture.leaf_key_der.clone()),
+        );
+        let server_config = build_manual_server_config_from_certs(
+            fixture.chain.clone(),
+            key,
+            DEFAULT_MAX_SERVED_CHAIN_CERTS,
+        )
+        .unwrap();
+        let addr = start_tls_server(server_config).await;
+        let client = connect_tls(addr, make_client_config(&fixture.root_ye_anchor)).await;
+        drop(client);
+    }
+
+    #[tokio::test]
+    async fn max_served_chain_certs_two_anchors_on_first_root() {
+        let fixture = chain_fixture::generate_diagnostic_chain();
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
+            rustls::pki_types::PrivatePkcs8KeyDer::from(fixture.leaf_key_der.clone()),
+        );
+        let server_config =
+            build_manual_server_config_from_certs(fixture.chain.clone(), key, 2).unwrap();
+        let addr = start_tls_server(server_config).await;
+        let client = connect_tls(addr, make_client_config(&fixture.root_ye_anchor)).await;
+        drop(client);
     }
 }

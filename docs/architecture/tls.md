@@ -247,6 +247,30 @@ The custom resolver must handle the case where no matching certificate exists
 for the SNI hostname — in this case, the handshake fails, which is the correct
 behavior (we don't serve a default certificate for unknown domains).
 
+## Chain Hygiene (Served Chain Trimming)
+
+Before any resolved certificate chain reaches the TLS cert resolver — both the
+ACME resolver and the manual-mode loader — it passes through a shared
+post-processing step (`src/tls/chain.rs`):
+
+1. **Trailing trust anchors are dropped**: self-signed CA certs at the end of
+   the resolved chain (subject == issuer with `CA:TRUE`) are removed. A
+   WARN naming the dropped count and rule is always emitted; nothing is
+   dropped silently.
+2. **Cap**: if the remaining chain still exceeds the per-listener
+   `tls.max_served_chain_certs` knob (default 3, static config), it is
+   truncated to the cap with a WARN carrying the count.
+3. **Manual-mode bundle validation** (`src/tls/config.rs::load_certs`): a
+   CA-first bundle is rejected at startup (leaf-first is enforced as an error,
+   never auto-reordered), bundles above 3 certs WARN, and the leaf's
+   `not_after` is checked at startup (WARN within 7 days, ERROR when expired).
+
+Rationale: Let's Encrypt compatibility chains served via rustls-acme can
+include cross-signed root copies (4-certificate chains), which scanners flag
+as "certificate chain too long" (review #013 W1, addendum 2026-12-29). A
+trimmed leaf+intermediates chain still verifies for clients anchoring on the
+root; trust anchors are not needed in the server's chain.
+
 ## HTTP Listener (Port 80)
 
 Each listener has its own HTTP listener on port 80 (or the configured
