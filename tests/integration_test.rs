@@ -2689,14 +2689,197 @@ mod ws_upgrade_tests {
         let _ = upstream.shutdown_tx.send(());
     }
 
-    // C2 interim (review #011): an extended CONNECT (:protocol: websocket) on
-    // an h2 connection must be refused fast and cleanly with today's default
-    // (501) — never a hang. Once RFC 8441 echo support lands
-    // (proxy/h2-extended-connect-websockets) this test should be extended
-    // there; the client-side h2 extended-CONNECT plumbing below is what gets
-    // reused.
+    // C2 (review #011): full RFC 8441 handshake over an h2-ALPN connection —
+    // extended CONNECT (:protocol: websocket) completes 200-through-the-proxy,
+    // the proxy translates it to an RFC 6455 h1 handshake upstream and splices
+    // the streams, so real websocket frames echo bidirectionally.
+    struct H2Duplex {
+        recv: h2::RecvStream,
+        send: h2::SendStream<hyper::body::Bytes>,
+        buffered: Vec<u8>,
+    }
+
+    impl tokio::io::AsyncRead for H2Duplex {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if !self.buffered.is_empty() {
+                let n = std::cmp::min(self.buffered.len(), buf.remaining());
+                let drained: Vec<u8> = self.buffered.drain(..n).collect();
+                buf.put_slice(&drained);
+                return std::task::Poll::Ready(Ok(()));
+            }
+            match self.recv.poll_data(cx) {
+                std::task::Poll::Ready(Some(Ok(data))) => {
+                    let _ = self.recv.flow_control().release_capacity(data.len());
+                    let n = std::cmp::min(data.len(), buf.remaining());
+                    buf.put_slice(&data[..n]);
+                    if n < data.len() {
+                        self.buffered = data[n..].to_vec();
+                    }
+                    std::task::Poll::Ready(Ok(()))
+                }
+                std::task::Poll::Ready(Some(Err(e))) => {
+                    std::task::Poll::Ready(Err(std::io::Error::other(e)))
+                }
+                std::task::Poll::Ready(None) => std::task::Poll::Ready(Ok(())),
+                std::task::Poll::Pending => std::task::Poll::Pending,
+            }
+        }
+    }
+
+    impl tokio::io::AsyncWrite for H2Duplex {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let send = &mut self.get_mut().send;
+            send.reserve_capacity(buf.len());
+            while send.capacity() == 0 {
+                match send.poll_capacity(cx) {
+                    std::task::Poll::Ready(Some(Ok(0))) => {}
+                    std::task::Poll::Ready(Some(Ok(_))) => break,
+                    std::task::Poll::Ready(Some(Err(e))) => {
+                        return std::task::Poll::Ready(Err(std::io::Error::other(
+                            e,
+                        )));
+                    }
+                    std::task::Poll::Ready(None) => {
+                        return std::task::Poll::Ready(Err(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "h2 send stream closed",
+                        )));
+                    }
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                }
+            }
+            let n = std::cmp::min(buf.len(), send.capacity());
+            send.send_data(hyper::body::Bytes::copy_from_slice(&buf[..n]), false)
+                .map_err(std::io::Error::other)?;
+            std::task::Poll::Ready(Ok(n))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            let send = &mut self.get_mut().send;
+            send.send_data(hyper::body::Bytes::new(), true)
+                .map_err(std::io::Error::other)?;
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
     #[tokio::test]
-    async fn h2_extended_connect_websocket_attempt_resolves_fast_with_default_refusal() {
+    async fn h2_extended_connect_websocket_completes_rfc8441_handshake_and_echoes() {
+        let upstream_port = ws_fixture::spawn_ws_echo_upstream().await.port();
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{upstream_port}"),
+            true,
+            16,
+        )
+        .await;
+
+        let tls_stream = tls_harness::connect_tls_with_alpn(proxy.addr, Some(b"h2")).await;
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(&b"h2"[..]),
+            "test requires a real h2 connection"
+        );
+
+        let (mut sender, conn) = h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req = hyper::http::Request::builder()
+            .method("CONNECT")
+            .uri("https://test.local/-/ws")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("sec-websocket-version", "13")
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(h2::ext::Protocol::from_static("websocket"));
+
+        let (resp, send_stream) = sender
+            .send_request(req, false)
+            .expect("send extended CONNECT");
+        let response = tokio::time::timeout(Duration::from_secs(5), resp)
+            .await
+            .expect("extended CONNECT response timed out")
+            .expect("h2 stream error");
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::OK,
+            "RFC 8441 successful CONNECT response must be 2xx"
+        );
+        let (parts, body) = response.into_parts();
+        assert!(
+            parts.headers.get("transfer-encoding").is_none(),
+            "successful extended CONNECT response must be a bare 2xx"
+        );
+
+        let duplex = H2Duplex {
+            recv: body,
+            send: send_stream,
+            buffered: Vec::new(),
+        };
+        let mut ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            duplex,
+            tokio_tungstenite::tungstenite::protocol::Role::Client,
+            None,
+        )
+        .await;
+
+        ws_fixture::send_text(&mut ws, "frame-alpha").await;
+        assert_eq!(
+            ws_fixture::recv_text(&mut ws, ECHO_TIMEOUT).await,
+            "frame-alpha"
+        );
+
+        ws_fixture::send_binary(&mut ws, b"\x00\x01binary-over-h2").await;
+        assert_eq!(
+            ws_fixture::recv_binary(&mut ws, ECHO_TIMEOUT).await,
+            b"\x00\x01binary-over-h2"
+        );
+
+        ws_fixture::send_text(&mut ws, "frame-omega").await;
+        assert_eq!(
+            ws_fixture::recv_text(&mut ws, ECHO_TIMEOUT).await,
+            "frame-omega"
+        );
+
+        tokio::time::timeout(TEARDOWN_TIMEOUT, ws.close(None))
+            .await
+            .expect("close timed out")
+            .expect("close failed");
+
+        drop(ws);
+
+        let _ = sender;
+        conn_task.abort();
+
+        proxy.await_idle(TEARDOWN_TIMEOUT).await;
+    }
+
+    // C2 fallback refusal (fast + clean, review #011 S1.4): with the claim
+    // path claimed but the upstream dead, the extended CONNECT must resolve
+    // quickly with 502 — never a hang.
+    #[tokio::test]
+    async fn h2_extended_connect_websocket_to_dead_upstream_resolves_fast_with_502() {
         let proxy = spawn_ws_proxy(&format!("127.0.0.1:{DEAD_UPSTREAM_PORT}"), true, 8).await;
 
         let tls_stream = tls_harness::connect_tls_with_alpn(proxy.addr, Some(b"h2")).await;
@@ -2709,7 +2892,9 @@ mod ws_upgrade_tests {
         let (mut sender, conn) = h2::client::handshake(tls_stream)
             .await
             .expect("h2 handshake");
-        tokio::spawn(conn);
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
 
         let mut req = hyper::http::Request::builder()
             .method("CONNECT")
@@ -2721,19 +2906,66 @@ mod ws_upgrade_tests {
 
         let start = std::time::Instant::now();
         let (resp, _send_stream) = sender
+            .send_request(req, false)
+            .expect("send extended CONNECT");
+        let response = tokio::time::timeout(Duration::from_secs(3), resp)
+            .await
+            .expect("extended CONNECT must not hang; upstream failure must resolve fast");
+        let response = response.expect("h2 stream error");
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::BAD_GATEWAY,
+            "claimed extended CONNECT with dead upstream must be 502"
+        );
+        assert!(elapsed < Duration::from_secs(3));
+    }
+
+    // C2 refusal for non-websocket protocols on the h2 path: extended CONNECT
+    // carrying a protocol other than "websocket" must be refused fast (501).
+    #[tokio::test]
+    async fn h2_extended_connect_non_websocket_protocol_refused_fast_with_501() {
+        let proxy = spawn_ws_proxy(&format!("127.0.0.1:{DEAD_UPSTREAM_PORT}"), true, 8).await;
+
+        let tls_stream = tls_harness::connect_tls_with_alpn(proxy.addr, Some(b"h2")).await;
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(&b"h2"[..]),
+            "test requires a real h2 connection"
+        );
+
+        let (mut sender, conn) = h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let mut req = hyper::http::Request::builder()
+            .method("CONNECT")
+            .uri("https://test.local/-/mqtt")
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(h2::ext::Protocol::from_static("mqtt"));
+
+        let start = std::time::Instant::now();
+        let (resp, _send_stream) = sender
             .send_request(req, true)
             .expect("send extended CONNECT");
         let response = tokio::time::timeout(Duration::from_secs(3), resp)
             .await
-            .expect("extended CONNECT must not hang; it refused fast with today's default");
+            .expect("extended CONNECT must not hang");
         let response = response.expect("h2 stream error");
         let elapsed = start.elapsed();
 
         assert_eq!(
             response.status(),
             axum::http::StatusCode::NOT_IMPLEMENTED,
-            "expected the fast 501 refusal on the h2 extended CONNECT"
+            "expected the fast 501 refusal for a non-websocket :protocol"
         );
         assert!(elapsed < Duration::from_secs(3));
+        let _ = sender;
     }
 }

@@ -95,15 +95,24 @@ pub async fn connect_websocket_through_proxy(
     WebSocketStream::from_raw_socket(tls_stream, Role::Client, None).await
 }
 
-pub async fn send_text(ws: &mut WsStream, text: &str) {
+pub async fn send_text<S>(ws: &mut WebSocketStream<S>, text: &str)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     ws.send(Message::Text(text.into())).await.unwrap();
 }
 
-pub async fn send_binary(ws: &mut WsStream, payload: &[u8]) {
+pub async fn send_binary<S>(ws: &mut WebSocketStream<S>, payload: &[u8])
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     ws.send(Message::Binary(payload.to_vec().into())).await.unwrap();
 }
 
-pub async fn recv_text(ws: &mut WsStream, timeout: Duration) -> String {
+pub async fn recv_text<S>(ws: &mut WebSocketStream<S>, timeout: Duration) -> String
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let msg = tokio::time::timeout(timeout, ws.next())
         .await
         .expect("timeout waiting for echoed websocket frame")
@@ -115,7 +124,10 @@ pub async fn recv_text(ws: &mut WsStream, timeout: Duration) -> String {
     }
 }
 
-pub async fn recv_binary(ws: &mut WsStream, timeout: Duration) -> Vec<u8> {
+pub async fn recv_binary<S>(ws: &mut WebSocketStream<S>, timeout: Duration) -> Vec<u8>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let msg = tokio::time::timeout(timeout, ws.next())
         .await
         .expect("timeout waiting for echoed websocket frame")
@@ -127,7 +139,10 @@ pub async fn recv_binary(ws: &mut WsStream, timeout: Duration) -> Vec<u8> {
     }
 }
 
-pub async fn expect_ws_termination(ws: &mut WsStream, timeout: Duration) {
+pub async fn expect_ws_termination<S>(ws: &mut WebSocketStream<S>, timeout: Duration)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let outcome = tokio::time::timeout(timeout, ws.next())
         .await
         .expect("websocket connection did not terminate in time");
