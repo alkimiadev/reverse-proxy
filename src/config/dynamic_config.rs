@@ -83,6 +83,8 @@ pub struct SiteConfig {
     pub upstream_connect_timeout_secs: u64,
     #[serde(default = "default_request_timeout")]
     pub upstream_request_timeout_secs: u64,
+    #[serde(default)]
+    pub enable_websockets: bool,
 }
 
 fn default_upstream_scheme() -> String {
@@ -238,6 +240,7 @@ mod tests {
             upstream_scheme: "http".to_string(),
             upstream_connect_timeout_secs: 5,
             upstream_request_timeout_secs: 60,
+            enable_websockets: false,
         });
         let new_dynamic = DynamicConfig::from_sites(
             new_dynamic.sites,
@@ -458,6 +461,7 @@ mod tests {
                 upstream_scheme: "http".to_string(),
                 upstream_connect_timeout_secs: 5,
                 upstream_request_timeout_secs: 60,
+                enable_websockets: false,
             },
             SiteConfig {
                 host: "www.example.com".to_string(),
@@ -465,6 +469,7 @@ mod tests {
                 upstream_scheme: "http".to_string(),
                 upstream_connect_timeout_secs: 5,
                 upstream_request_timeout_secs: 60,
+                enable_websockets: false,
             },
         ];
         let table = build_routing_table(&sites);
@@ -481,6 +486,7 @@ mod tests {
             upstream_scheme: "http".to_string(),
             upstream_connect_timeout_secs: 5,
             upstream_request_timeout_secs: 60,
+            enable_websockets: false,
         }];
         let config = DynamicConfig::from_sites(
             sites,

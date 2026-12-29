@@ -22,6 +22,10 @@ pub enum ProxyError {
     UnknownHost,
     #[error("missing host header")]
     MissingHost,
+    #[error("Websocket upgrade is not supported")]
+    UpgradeNotSupported,
+    #[error("CONNECT method is not supported for this endpoint")]
+    ConnectMethodNotAllowed,
 }
 
 impl ProxyError {
@@ -34,6 +38,8 @@ impl ProxyError {
             Self::UpstreamTimeout => StatusCode::GATEWAY_TIMEOUT,
             Self::UnknownHost => StatusCode::NOT_FOUND,
             Self::MissingHost => StatusCode::BAD_REQUEST,
+            Self::UpgradeNotSupported => StatusCode::NOT_IMPLEMENTED,
+            Self::ConnectMethodNotAllowed => StatusCode::METHOD_NOT_ALLOWED,
         }
     }
 
@@ -46,6 +52,8 @@ impl ProxyError {
             Self::UpstreamTimeout => "Gateway Timeout",
             Self::UnknownHost => "Not Found",
             Self::MissingHost => "Bad Request",
+            Self::UpgradeNotSupported => "Websocket Upgrade Not Supported",
+            Self::ConnectMethodNotAllowed => "Method Not Allowed",
         }
     }
 }

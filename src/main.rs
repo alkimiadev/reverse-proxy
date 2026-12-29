@@ -87,6 +87,7 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
         config: config_arc.clone(),
         http_client,
         https_client,
+        ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
     });
 
     let reload_handle = Arc::new(ConfigReloadHandle::new(

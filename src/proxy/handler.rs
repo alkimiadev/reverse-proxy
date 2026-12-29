@@ -19,11 +19,13 @@ use crate::log_request;
 use crate::log_upstream_error;
 use crate::proxy::error::ProxyError;
 use crate::proxy::headers::{inject_proxy_headers, remove_hop_by_hop};
+use crate::proxy::upgrade::{self, UpgradeIntent};
 
 pub struct ProxyState {
     pub config: Arc<ArcSwap<DynamicConfig>>,
     pub http_client: Client<HttpConnector, Body>,
     pub https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
+    pub ws_refusal_coalescer: upgrade::RefusalWarnCoalescer,
 }
 
 async fn proxy_handler(
@@ -46,22 +48,58 @@ async fn proxy_handler(
     let host = if host.is_empty() {
         return ProxyError::MissingHost.into_response();
     } else {
-        host
+        host.to_owned()
     };
 
     let config = state.config.load();
-    let site = match config.lookup(host) {
+    let site = match config.lookup(&host) {
         Some(s) => s.clone(),
         None => return ProxyError::UnknownHost.into_response(),
     };
 
     let host_owned = host.to_string();
-    inject_proxy_headers(req.headers_mut(), remote_addr);
-    remove_hop_by_hop(req.headers_mut());
+    let mut upgrade_intent: UpgradeIntent =
+        upgrade::detect_upgrade_intent(req.method(), req.headers());
+    if req.extensions().get::<hyper::ext::Protocol>().is_some() {
+        upgrade_intent.extended_connect = true;
+    }
+    req.extensions_mut().insert(upgrade_intent);
 
     let upstream_scheme = site.upstream_scheme.clone();
     let upstream = site.upstream.clone();
     let upstream_addr = format!("{}://{}", upstream_scheme, upstream);
+
+    if site.enable_websockets && upgrade_intent.is_upgrade_shaped() {
+        let status = upgrade_intent.refusal_status();
+        if state
+            .ws_refusal_coalescer
+            .should_warn(&host, &path, Instant::now())
+        {
+            warn!(
+                prefix = "UPGRADE_REFUSED",
+                client_ip = %client_ip,
+                host = %host,
+                method = %method,
+                path = %path,
+                status = %status.as_u16(),
+                "websocket upgrade refused (not supported)"
+            );
+        }
+        let duration_ms = start.elapsed().as_millis() as u64;
+        log_request!(
+            &client_ip,
+            &host_owned,
+            &method,
+            &path,
+            status.as_u16(),
+            &upstream,
+            duration_ms
+        );
+        return upgrade::refuse_upgrade(upgrade_intent);
+    }
+
+    inject_proxy_headers(req.headers_mut(), remote_addr);
+    remove_hop_by_hop(req.headers_mut());
     let upstream_uri = match build_upstream_uri(&upstream_scheme, &upstream, req.uri()) {
         Ok(uri) => uri,
         Err(()) => {
@@ -343,6 +381,7 @@ mod tests {
             ))),
             http_client: create_http_client(),
             https_client: create_https_client(),
+            ws_refusal_coalescer: upgrade::RefusalWarnCoalescer::default(),
         })
     }
 
@@ -369,6 +408,7 @@ mod tests {
             upstream_scheme: "http".to_string(),
             upstream_connect_timeout_secs: 5,
             upstream_request_timeout_secs: 60,
+            enable_websockets: false,
         }]);
         let router = proxy_router(state);
         let req = make_request_with_connect_info(
@@ -389,6 +429,7 @@ mod tests {
             upstream_scheme: "http".to_string(),
             upstream_connect_timeout_secs: 5,
             upstream_request_timeout_secs: 60,
+            enable_websockets: false,
         }]);
         let router = proxy_router(state);
         let req = make_request_with_connect_info(
@@ -399,6 +440,121 @@ mod tests {
         );
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    fn make_upgrade_site(enable_websockets: bool) -> SiteConfig {
+        SiteConfig {
+            host: "example.com".to_string(),
+            upstream: "127.0.0.1:8080".to_string(),
+            upstream_scheme: "http".to_string(),
+            upstream_connect_timeout_secs: 5,
+            upstream_request_timeout_secs: 60,
+            enable_websockets,
+        }
+    }
+
+    fn upgrade_request(
+        method: &str,
+        uri: &str,
+        headers: &[(&'static str, &'static str)],
+    ) -> Request<Body> {
+        let mut builder = Request::builder().method(method).uri(uri);
+        builder = builder.header("host", "example.com");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let mut req = builder.body(Body::empty()).unwrap();
+        req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+            12345,
+        )));
+        req
+    }
+
+    #[tokio::test]
+    async fn upgrade_request_refused_with_501_when_websockets_enabled() {
+        let state = make_proxy_state(vec![make_upgrade_site(true)]);
+        let req = upgrade_request(
+            "GET",
+            "/-/ws",
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+        );
+        let resp = proxy_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn connect_request_refused_with_405_when_websockets_enabled() {
+        let state = make_proxy_state(vec![make_upgrade_site(true)]);
+        let req = upgrade_request("CONNECT", "/-/ws", &[]);
+        let resp = proxy_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    }
+
+    #[tokio::test]
+    async fn h2_extended_connect_refused_with_501_when_websockets_enabled() {
+        let state = make_proxy_state(vec![make_upgrade_site(true)]);
+        let mut req = upgrade_request("CONNECT", "/-/ws", &[]);
+        req.extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
+        let resp = proxy_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+    }
+
+    #[tokio::test]
+    async fn upgrade_request_forwarded_as_today_when_websockets_disabled() {
+        let state = make_proxy_state(vec![make_upgrade_site(false)]);
+        let req = upgrade_request(
+            "GET",
+            "/-/ws",
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+        );
+        let resp = proxy_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn connect_request_forwarded_as_today_when_websockets_disabled() {
+        let state = make_proxy_state(vec![make_upgrade_site(false)]);
+        let req = upgrade_request("CONNECT", "/-/ws", &[]);
+        let resp = proxy_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn upgrade_intent_extension_available_to_handler_path() {
+        let state = make_proxy_state(vec![make_upgrade_site(false)]);
+        let req = upgrade_request(
+            "GET",
+            "/some/path",
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+        );
+        let router = proxy_router(state);
+        let mut req = req;
+        let intent = crate::proxy::upgrade::detect_upgrade_intent(
+            req.method(),
+            req.headers(),
+        );
+        assert!(intent.is_upgrade_shaped());
+        assert!(intent.wants_upgrade);
+        req.extensions_mut().insert(intent);
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[tokio::test]
+    async fn consecutive_upgrade_refusals_all_served_without_hang() {
+        let state = make_proxy_state(vec![make_upgrade_site(true)]);
+        let router = proxy_router(state);
+        for _ in 0..3 {
+            let req = upgrade_request(
+                "GET",
+                "/-/ws",
+                &[("connection", "upgrade"), ("upgrade", "websocket")],
+            );
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        }
     }
 
     #[test]
