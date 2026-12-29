@@ -111,6 +111,10 @@ TOML. See `docs/architecture/config.md` for full schema. Key validation rules:
   https_port on the same bind address
 - `admin_key_path` must be an absolute path or empty (empty disables admin);
   path traversal (`..`) is rejected; default is `/etc/reverse-proxy/admin-key`
+- On ACME listeners, every site `host` must appear in that listener's
+  `acme_domains` (exact, case-insensitive match; rule 25)
+- `tls.max_served_chain_certs` must be 1–16 (rule 26); `hsts_preload = true`
+  requires `hsts_max_age_secs > 0` (rule 27)
 
 ## Dependency hygiene
 

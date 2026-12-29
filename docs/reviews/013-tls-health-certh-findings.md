@@ -1,5 +1,5 @@
 ---
-status: open
+status: resolved
 last_updated: 2026-12-29
 reviewed_code:
   - src/tls/config.rs
@@ -74,6 +74,15 @@ Note: HSTS responses pass through the same response path as streaming bodies;
 only `parts.headers` is touched, so this does not conflict with the
 streaming-body fixes in review #009.
 
+**Update (2026-12-29): fixed.** Per-site dynamic fields
+(`hsts_max_age_secs`, `hsts_include_subdomains`, `hsts_preload`) + response
+middleware (`src/proxy/hsts.rs`) layered as the outermost layer on the proxy
+router (`proxy/hsts-middleware`, merged 05b6c90); proxy-generated 404/429/5xx
+and upgrade refusals carry HSTS, upstream headers are replaced not appended,
+redirect/plaintext listeners are exempt (proven by tests). Staged-rollout and
+sticky-risk guidance documented in `config.md` (validation rule 27,
+`HstsPreloadRequiresMaxAge`).
+
 ## Warning Findings
 
 ### W1. "Certificate chain too long" — manual-mode loader accepts any PEM bundle unvalidated [diagnose first, then S-sized fix]
@@ -98,6 +107,18 @@ drop nothing silently; (3) startup expiry check + warning log for manual
 mode (review #006 §5.5 already notes expiry/chain validity are unchecked);
 (4) manual-mode certs are loaded once at startup with no expiry monitoring —
 expired manual cert currently requires restart with no warning until then.
+
+**Update (2026-12-29): fixed.** Resolved-chain trimming implemented in
+`src/tls/chain.rs` (+ minimal DER walker `src/tls/der.rs`): trailing
+self-signed trust anchors are dropped with a WARN naming counts/rule, and a
+`tls.max_served_chain_certs` cap (default 3, validated 1–16, rule 26)
+truncates with a WARN — applied to the ACME resolver via the wrapping
+`ChainTrimmingCertResolver` and to manual mode in `build_server_config`
+(`tls/chain-hygiene`, merged df6ff88). Manual-mode hardening landed as
+specified in (2)+(3): CA-first bundles rejected at startup, >3-cert bundles
+WARN, leaf expiry WARN within 7 days / ERROR when expired. Verified against
+an rcgen-built 4-cert diagnostic-shape fixture (addendum above); no silent
+drops on either path.
 
 ### W2. OCSP stapling — rustls has protocol support but no fetcher; ~~recommend documented WONTFIX~~ decided WONTFIX [ADR-031]
 
@@ -141,6 +162,17 @@ leaves the old cert running until expiry with only per-order warnings.
 **Cheap mitigation**: expose `days_to_expiry` (and last ACME event) on
 `/admin/status` (`src/admin/handler.rs`), so external monitoring can alert.
 
+**Update (2026-12-29): mitigated.** `/admin/status` now reports
+`days_to_expiry`, `last_acme_event`, `last_acme_error` and `renewal_active`
+(`src/tls/cert_health.rs` + `src/admin/handler.rs`,
+`ops/admin-status-cert-expiry`, merged 3c17eb3). The renewal-stream silent
+stop (W3a) is loud: `state.next() → None` emits an ERROR naming
+"renewal has stopped" and flips a lasting `renewal_active=false` that
+monitoring can alert on; persistent `order` errors are recorded as
+`last_acme_error` (W3b). Residual risk accepted: an expired ACME cert still
+runs to expiry after the stream stop — the loud state + ERROR close the "log
+line is our only signal" gap, but alert routing is an operator concern.
+
 ### W4. No validation that per-site `host` is covered by the listener's `acme_domains` [small config-validation gap]
 
 **Location**: `src/config/validation.rs:155` (ACME requires non-empty
@@ -151,6 +183,12 @@ An ACME listener can host a site whose `host` is not among its
 failures only on that SNI. Add a validation rule: on an ACME listener, every
 site `host` must appear in `acme_domains`. Manual mode is exempt (cert
 serving is SNI-agnostic there today).
+
+**Update (2026-12-29): fixed.** Validation rule 25
+(`AcmeSiteHostUncovered`, exact case-insensitive hostname match, manual mode
+exempt) runs on both startup and reload through the shared `validate()`;
+a violating reload keeps the old config active
+(`config/acme-domain-site-coverage`, merged b5ba49e).
 
 ## Suggestion Findings
 
@@ -206,16 +244,19 @@ adding as hardening (review #006 §5.5) but are not what prod needs today.
 
 ## Recommended Fix Sequence
 
-1. **Diagnose W1** from production first (`openssl s_client -showcerts`) —
+1. ~~**Diagnose W1** from production first (`openssl s_client -showcerts`) —
    one command, determines whether the chain issue is manual-mode bundle
-   hygiene or an ACME/scan artifact.
-2. **Land C1 (HSTS)** — per-site dynamic-config fields + proxy-router
+   hygiene or an ACME/scan artifact.~~ — **done** (addendum above, 2026-12-29).
+2. ~~**Land C1 (HSTS)** — per-site dynamic-config fields + proxy-router
    response middleware + strip-upstream-HSTS + tests (including "no HSTS on
    the HTTP redirect listener" and "HSTS present on proxy-generated 404/429").
-   Size M. Coordinate with review #012 W3 (pemfile migration) if both touch
-   `src/tls/`.
-3. **Land W1 fix + W3 status exposure + W4 validation** as one TLS-hygiene
-   unit. Size S-M.
+   Size M.~~ Coordinate — **done** (`proxy/hsts-middleware`, 2026-12-29).
+   Coordinate with review #012 W3 (pemfile migration) if both touch
+   `src/tls/` — pemfile migration landed first (53b1dd8/adrs in #012).
+3. ~~**Land W1 fix + W3 status exposure + W4 validation** as one TLS-hygiene
+   unit. Size S-M.~~ — **done** (`tls/chain-hygiene` df6ff88,
+   `ops/admin-status-cert-expiry` 3c17eb3,
+   `config/acme-domain-site-coverage` b5ba49e, 2026-12-29).
 4. ~~**Document W2 (OCSP) as WONTFIX** in a short ADR~~ — **done**
    ([ADR-031](../architecture/decisions/031-ocsp-stapling.md), 2026-12-29).
 5. Defer S1 (ticketer).
