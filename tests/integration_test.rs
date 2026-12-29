@@ -619,7 +619,11 @@ async fn start_ws_probe_proxy(sites: Vec<SiteConfig>) -> axum::Router {
     let proxy_state = Arc::new(reverse_proxy::proxy::ProxyState {
         config: config_arc.clone(),
         http_client: reverse_proxy::proxy::create_http_client(),
-        https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+        https_client: reverse_proxy::proxy::create_https_client(
+            reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
+        )
+        .expect("https client"),
+        client_tls_config: reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
         ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
     });
     let rate_limiter = Arc::new(reverse_proxy::rate_limit::RateLimiter::new(config_arc.clone()));
@@ -660,7 +664,7 @@ async fn test_proxy_strips_upgrade_headers_when_websockets_disabled() {
 }
 
 #[tokio::test]
-async fn test_proxy_refuses_upgrade_request_when_websockets_enabled() {
+async fn test_proxy_claims_upgrade_when_websockets_enabled_and_forwards_non_101_with_upgrade_headers() {
     let upstream = spawn_upgrade_echoing_upstream().await;
     let addr = format!("127.0.0.1:{}", upstream.addr.port());
     let site = SiteConfig {
@@ -670,9 +674,10 @@ async fn test_proxy_refuses_upgrade_request_when_websockets_enabled() {
     let router = start_ws_probe_proxy(vec![site]).await;
 
     let resp = router.oneshot(ws_probe_request("/ws-probe", true)).await.unwrap();
-    assert!(resp.status() == axum::http::StatusCode::NOT_IMPLEMENTED);
+    assert!(resp.status() == axum::http::StatusCode::OK);
     let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
-    assert_eq!(&body[..], b"Websocket Upgrade Not Supported");
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(body, "connection=true|upgrade=true");
 
     let _ = upstream.shutdown_tx.send(());
 }
@@ -704,7 +709,11 @@ fn make_https_test_proxy_state(upstream_addr: &str) -> Arc<reverse_proxy::proxy:
             upstream_addr,
         ))),
         http_client: reverse_proxy::proxy::create_http_client(),
-        https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+        https_client: reverse_proxy::proxy::create_https_client(
+            reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
+        )
+        .expect("https client"),
+        client_tls_config: reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
         ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
     })
 }
@@ -1232,7 +1241,11 @@ mod idle_timeout_tests {
         let proxy_state = Arc::new(reverse_proxy::proxy::ProxyState {
             config: config_arc.clone(),
             http_client: reverse_proxy::proxy::create_http_client(),
-            https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+            https_client: reverse_proxy::proxy::create_https_client(
+                reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
+            )
+            .expect("https client"),
+            client_tls_config: reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
             ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
         });
         let rate_limiter =
@@ -1977,7 +1990,11 @@ mod hsts_tests {
         let proxy_state = Arc::new(reverse_proxy::proxy::ProxyState {
             config: config_arc.clone(),
             http_client: reverse_proxy::proxy::create_http_client(),
-            https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+            https_client: reverse_proxy::proxy::create_https_client(
+                reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
+            )
+            .expect("https client"),
+            client_tls_config: reverse_proxy::proxy::create_client_tls_config().expect("client TLS config"),
             ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
         });
         let rate_limiter =
@@ -2206,6 +2223,31 @@ mod hsts_tests {
     }
 
     #[tokio::test]
+    async fn upgrade_claim_path_response_carries_hsts() {
+        let (router, _config) = build_hsts_router(
+            vec![SiteConfig {
+                enable_websockets: true,
+                ..hsts_site("test.local", "127.0.0.1:8080", 86400, false, false)
+            }],
+            DEFAULT_RATE_LIMIT,
+        )
+        .await;
+
+        let mut req = proxy_request("test.local", "/-/ws");
+        req.headers_mut()
+            .insert(axum::http::header::CONNECTION, "upgrade".parse().unwrap());
+        req.headers_mut()
+            .insert(axum::http::header::UPGRADE, "websocket".parse().unwrap());
+
+        let resp = router.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            resp.headers().get(HSTS_HEADER).unwrap(),
+            "max-age=86400"
+        );
+    }
+
+    #[tokio::test]
     async fn upgrade_refusal_response_carries_hsts() {
         let (router, _config) = build_hsts_router(
             vec![SiteConfig {
@@ -2221,6 +2263,8 @@ mod hsts_tests {
             .insert(axum::http::header::CONNECTION, "upgrade".parse().unwrap());
         req.headers_mut()
             .insert(axum::http::header::UPGRADE, "websocket".parse().unwrap());
+        req.extensions_mut()
+            .insert(hyper::ext::Protocol::from_static("websocket"));
 
         let resp = router.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), axum::http::StatusCode::NOT_IMPLEMENTED);

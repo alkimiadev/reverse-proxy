@@ -171,17 +171,23 @@ connections immediately.
 **Note on `enable_websockets`**: This field is per-site (in `SiteConfig`,
 hot-reloadable) rather than a global static flag because websocket passthrough
 is a per-backend property — Gitea needs it, static sites do not — and
-following the per-site pattern of the timeout fields (ADR-015). While the
-upgrade core does not exist yet, the flag gates nothing on the forward path:
-with `false` (the current default) the request is handled exactly as before
-(hop-by-hop `Connection`/`Upgrade` headers are stripped and the request is
-forwarded, so the upstream answers 405/426). With `true`, upgrade-shaped
-requests (h1 `Connection: Upgrade` + `Upgrade` header, `CONNECT`, or h2
-extended CONNECT) receive a clean refusal built by `refuse_upgrade()` —
-`501 Not Implemented` for upgrade requests, `405 Method Not Allowed` for plain
-`CONNECT` — plus a coalesced WARN (`UPGRADE_REFUSED`, one per host+path per
-minute) alongside the usual per-request REQUEST log line. When the h1/h2
-upgrade cores land, `true` will switch these requests to passthrough instead.
+following the per-site pattern of the timeout fields (ADR-015). With `false`
+(default), upgrade-shaped requests are handled exactly as before (hop-by-hop
+`Connection`/`Upgrade` headers are stripped and the request is forwarded, so
+the upstream answers 405/426). With `true`, an h1 upgrade request
+(`Connection: Upgrade` + `Upgrade` header) is served through the dedicated
+h1 upgrade path: a fresh upstream connection (bypassing the pooled client)
+carries the re-injected `Connection: Upgrade`/`Upgrade` headers upstream; an
+upstream `101` response is relayed verbatim (minus the `server` header) and
+the connection is spliced bidirectionally — spliced bytes are exempt from the
+body limit, `upstream_request_timeout_secs`, and the idle watchdog, and are
+released together with their connection-semaphore permit when either end
+drops. A non-101 upstream answer (426, 405, …) is forwarded as an ordinary
+proxied response. Still-refused shapes: plain h1 `CONNECT` → `405` and h2
+extended CONNECT → `501` (built by `refuse_upgrade()`, plus a coalesced WARN
+`UPGRADE_REFUSED`, one per host+path per minute, alongside the usual
+per-request REQUEST log line); those headers are attached without an `Allow`
+header (the proxy forwards arbitrary methods).
 
 **Note on HSTS (`hsts_max_age_secs`, `hsts_include_subdomains`, `hsts_preload`)**:
 These per-site fields (in `SiteConfig`, hot-reloadable) control the

@@ -198,8 +198,61 @@ impl ConnectionSemaphore {
     }
 }
 
+/// Tracks per-connection upgraded (spliced) streams so the connection task
+/// keeps holding its semaphore permit / in-flight guard for the entire splice
+/// lifetime. The h1 upgrade path registers a guard before returning the 101
+/// response and the connection task waits until the tracker is idle before
+/// dropping the permit (review #011 C1).
+pub struct SpliceTracker {
+    idle_state: Arc<IdleState>,
+    count: tokio::sync::watch::Sender<usize>,
+}
+
+pub type SpliceTrackerHandle = Arc<SpliceTracker>;
+
+impl SpliceTracker {
+    pub(crate) fn new(idle_state: Arc<IdleState>) -> Self {
+        Self {
+            idle_state,
+            count: tokio::sync::watch::Sender::new(0),
+        }
+    }
+
+    pub fn register(self: &Arc<Self>) -> SpliceGuard {
+        self.count.send_modify(|count| *count += 1);
+        self.idle_state.in_flight.fetch_add(1, Ordering::SeqCst);
+        SpliceGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    pub(crate) async fn wait_until_idle(&self) {
+        let _ = self
+            .count
+            .subscribe()
+            .wait_for(|count| *count == 0)
+            .await;
+    }
+
+    pub fn active_count(&self) -> usize {
+        *self.count.borrow()
+    }
+}
+
+pub struct SpliceGuard {
+    tracker: Arc<SpliceTracker>,
+}
+
+impl Drop for SpliceGuard {
+    fn drop(&mut self) {
+        self.tracker.count.send_modify(|count| *count -= 1);
+        self.tracker.idle_state.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.tracker.idle_state.touch();
+    }
+}
+
 #[derive(Debug)]
-struct IdleState {
+pub(crate) struct IdleState {
     last_activity: Mutex<Instant>,
     in_flight: AtomicUsize,
 }
@@ -442,10 +495,16 @@ pub async fn serve_https_listener(
                     let is_h2 = alpn == Some(b"h2");
 
                     let idle_state = Arc::new(IdleState::new());
+                    let splices = if is_h2 {
+                        None
+                    } else {
+                        Some(SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone())))
+                    };
 
                     let svc = ConnectInfoService {
                         inner: router.into_service::<Incoming>(),
                         remote_addr,
+                        splices: splices.clone(),
                     };
                     let svc = IdleTrackingService {
                         inner: svc,
@@ -509,6 +568,10 @@ pub async fn serve_https_listener(
                                 );
                             }
                         }
+
+                        if let Some(splices) = &splices {
+                            splices.wait_until_idle().await;
+                        }
                     }
                 });
             }
@@ -544,6 +607,7 @@ pub async fn drain_in_flight(
 struct ConnectInfoService<S> {
     inner: S,
     remote_addr: SocketAddr,
+    splices: Option<SpliceTrackerHandle>,
 }
 
 impl<S> Service<Request<Incoming>> for ConnectInfoService<S>
@@ -564,6 +628,9 @@ where
 
     fn call(&mut self, mut req: Request<Incoming>) -> Self::Future {
         req.extensions_mut().insert(ConnectInfo(self.remote_addr));
+        if let Some(splices) = &self.splices {
+            req.extensions_mut().insert(splices.clone());
+        }
         self.inner.call(req)
     }
 }
@@ -833,6 +900,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn splice_tracker_register_and_drop_updates_counts() {
+        let idle_state = Arc::new(IdleState::new());
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        assert_eq!(tracker.active_count(), 0);
+
+        let guard = tracker.register();
+        assert_eq!(tracker.active_count(), 1);
+        assert_eq!(idle_state.in_flight(), 1);
+
+        drop(guard);
+        assert_eq!(tracker.active_count(), 0);
+        assert_eq!(idle_state.in_flight(), 0);
+
+        tracker.wait_until_idle().await;
+    }
+
+    #[tokio::test]
+    async fn splice_tracker_wait_returns_immediately_when_idle() {
+        let idle_state = Arc::new(IdleState::new());
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        let start = Instant::now();
+        tracker.wait_until_idle().await;
+        assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn splice_tracker_wait_blocks_until_all_guards_dropped() {
+        let idle_state = Arc::new(IdleState::new());
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        let guard = tracker.register();
+
+        let waiter = tokio::spawn({
+            let tracker = tracker.clone();
+            async move {
+                tracker.wait_until_idle().await;
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished(), "waiter should still be waiting");
+
+        drop(guard);
+        tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .expect("waiter unblocked after guard drop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn splice_tracker_keeps_idle_watchdog_blocked() {
+        let idle_state = Arc::new(IdleState::new());
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        let _guard = tracker.register();
+
+        let result = tokio::time::timeout(
+            Duration::from_millis(200),
+            idle_watchdog(idle_state.clone(), Duration::from_millis(50)),
+        )
+        .await;
+        assert!(
+            result.is_err(),
+            "watchdog must not fire while a splice guard keeps in-flight > 0"
+        );
+    }
+
+    #[tokio::test]
     async fn connection_semaphore_reports_cap() {
         let sem = ConnectionSemaphore::new(7);
         assert_eq!(sem.max_connections(), 7);
@@ -985,5 +1118,250 @@ mod tests {
         .await;
 
         assert!(result.is_err(), "watchdog should not fire with in-flight > 0");
+    }
+
+    fn ws_e2e_proxy_router(upstream: String) -> Router {
+        use crate::config::dynamic_config::{
+            BodyConfig, DynamicConfig, RateLimitConfig, SiteConfig,
+        };
+        use crate::proxy::ProxyState;
+
+        let site = SiteConfig {
+            host: "example.com".to_string(),
+            enable_websockets: true,
+            upstream,
+            ..Default::default()
+        };
+        let state = Arc::new(ProxyState {
+            config: Arc::new(arc_swap::ArcSwap::from_pointee(
+                DynamicConfig::from_sites(
+                    vec![site],
+                    RateLimitConfig {
+                        requests_per_second: 100,
+                        burst: 100,
+                    },
+                    BodyConfig { limit_bytes: 104857600 },
+                ),
+            )),
+            http_client: crate::proxy::create_http_client(),
+            https_client: crate::proxy::create_https_client(
+                crate::proxy::create_client_tls_config().expect("client TLS config"),
+            )
+            .expect("HTTPS client"),
+            client_tls_config: crate::proxy::create_client_tls_config().expect("client TLS config"),
+            ws_refusal_coalescer: crate::proxy::upgrade::RefusalWarnCoalescer::default(),
+        });
+        crate::proxy::proxy_router(state)
+    }
+
+    async fn spawn_ws_echo_upstream() -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream = listener.local_addr().unwrap().to_string();
+        let task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let mut head = Vec::new();
+            loop {
+                let read = sock.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..read]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            assert!(
+                head.contains("upgrade: websocket"),
+                "upstream must receive re-injected upgrade header, got:\n{head}"
+            );
+            assert!(
+                head.contains("connection: upgrade"),
+                "upstream must receive connection: upgrade, got:\n{head}"
+            );
+            assert!(
+                head.contains("host: example.com"),
+                "upstream must receive rewritten host, got:\n{head}"
+            );
+            assert!(
+                head.contains("x-real-ip: 127.0.0.1"),
+                "upstream must receive injected proxy headers, got:\n{head}"
+            );
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nserver: gitea\r\n\
+                  upgrade: websocket\r\nconnection: Upgrade\r\n\
+                  sec-websocket-accept: HSmrc0sMlYUkAGmm5OPpG2HaGWk=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            loop {
+                let read = match sock.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    Err(_) => break,
+                };
+                if sock.write_all(&buf[..read]).await.is_err() {
+                    break;
+                }
+            }
+        });
+        (upstream, task)
+    }
+
+    async fn ws_e2e_serve(
+        router: Router,
+        conn_sem: Arc<ConnectionSemaphore>,
+    ) -> (
+        std::net::SocketAddr,
+        tokio::sync::watch::Sender<bool>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = tokio::spawn(serve_https_listener(
+            listener,
+            test_tls_acceptor(),
+            router,
+            shutdown_rx,
+            InFlightCounter::new(),
+            Duration::from_secs(2),
+            Duration::from_secs(10),
+            conn_sem,
+        ));
+        (addr, shutdown_tx, handle)
+    }
+
+    #[tokio::test]
+    async fn h1_upgrade_e2e_replies_101_and_splices_bidirectionally() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsConnector;
+
+        let (upstream, upstream_echo) = spawn_ws_echo_upstream().await;
+        let router = ws_e2e_proxy_router(upstream);
+
+        let conn_sem = ConnectionSemaphore::new(1);
+        let (proxy_addr, shutdown_tx, listener_task) =
+            ws_e2e_serve(router, conn_sem.clone()).await;
+
+        let connector = TlsConnector::from(test_client_tls_config());
+        let server_name =
+            rustls::pki_types::ServerName::try_from("test.local".to_string()).unwrap();
+
+        let mut tls_stream = loop {
+            let attempt = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            match connector.connect(server_name.clone(), attempt).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+
+        tls_stream
+            .write_all(
+                b"GET /-/ws HTTP/1.1\r\nhost: example.com\r\n\
+                  upgrade: websocket\r\nconnection: Upgrade\r\n\
+                  sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  sec-websocket-version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut response_head = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let read = tls_stream.read(&mut chunk).await.unwrap();
+            response_head.extend_from_slice(&chunk[..read]);
+            if response_head.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&response_head).to_ascii_lowercase();
+        assert!(
+            head.starts_with("http/1.1 101 switching protocols"),
+            "expected 101, got:\n{head}"
+        );
+        assert!(head.contains("sec-websocket-accept"), "head:\n{head}");
+        assert!(!head.contains("server:"), "head must not relay server:\n{head}");
+
+        tls_stream.write_all(b"proxy-echo-payload").await.unwrap();
+        let mut echoed = Vec::new();
+        while echoed.len() < b"proxy-echo-payload".len() {
+            let read = tls_stream.read(&mut chunk).await.unwrap();
+            echoed.extend_from_slice(&chunk[..read]);
+        }
+        assert_eq!(&echoed[..], b"proxy-echo-payload");
+
+        drop(tls_stream);
+
+        tokio::time::timeout(Duration::from_secs(5), upstream_echo)
+            .await
+            .expect("upstream echo should end after client teardown")
+            .unwrap();
+
+        let _released_permit = tokio::time::timeout(Duration::from_secs(5), conn_sem.acquire_owned())
+            .await
+            .expect("semaphore permit must be released after splice teardown")
+            .expect("acquire must succeed");
+        drop(shutdown_tx);
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h1_upgrade_e2e_dead_upstream_answers_502_and_closes_client() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsConnector;
+
+        let dead_port: u16 = 1;
+        let router = ws_e2e_proxy_router(format!("127.0.0.1:{dead_port}"));
+
+        let conn_sem = ConnectionSemaphore::new(1);
+        let (proxy_addr, shutdown_tx, listener_task) =
+            ws_e2e_serve(router, conn_sem.clone()).await;
+
+        let connector = TlsConnector::from(test_client_tls_config());
+        let server_name =
+            rustls::pki_types::ServerName::try_from("test.local".to_string()).unwrap();
+
+        let mut tls_stream = loop {
+            let attempt = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            match connector.connect(server_name.clone(), attempt).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+
+        tls_stream
+            .write_all(
+                b"GET /-/ws HTTP/1.1\r\nhost: example.com\r\n\
+                  upgrade: websocket\r\nconnection: Upgrade\r\n\
+                  sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  sec-websocket-version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut response_head = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let read = tls_stream.read(&mut chunk).await.unwrap();
+            response_head.extend_from_slice(&chunk[..read]);
+            if response_head.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&response_head).to_ascii_lowercase();
+        assert!(
+            head.starts_with("http/1.1 502 bad gateway"),
+            "expected 502 for dead upstream, got:\n{head}"
+        );
+
+        drop(tls_stream);
+
+        let _released_permit = tokio::time::timeout(Duration::from_secs(5), conn_sem.acquire_owned())
+            .await
+            .expect("semaphore permit must be released after 502")
+            .expect("acquire must succeed");
+        drop(shutdown_tx);
+        listener_task.abort();
     }
 }

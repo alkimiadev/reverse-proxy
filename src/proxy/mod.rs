@@ -4,9 +4,10 @@ pub mod handler;
 pub mod headers;
 pub mod hsts;
 pub mod upgrade;
+pub mod upgrade_h1;
 
 pub use crate::config::dynamic_config::normalize_host;
-pub use handler::{create_http_client, create_https_client, proxy_router, ProxyState};
+pub use handler::{create_http_client, create_https_client, create_client_tls_config, proxy_router, ProxyState};
 pub use hsts::{hsts_header_value, hsts_middleware, hsts_site_for_host, HSTS_HEADER_NAME};
 pub use upgrade::{detect_upgrade_intent, refuse_upgrade, RefusalWarnCoalescer, UpgradeIntent};
 
