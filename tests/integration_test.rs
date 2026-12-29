@@ -2411,6 +2411,7 @@ mod hsts_tests {
             cert_health: Arc::new(
                 reverse_proxy::tls::cert_health::TlsCertHealth::new(),
             ),
+            connection_counters: reverse_proxy::server::InFlightCounter::new(),
         });
 
         let (addr, handle) = reverse_proxy::health::start_health_check_listener(
@@ -2469,6 +2470,7 @@ mod hsts_tests {
             start_time: std::time::Instant::now(),
             key_hash: key_hash_arc.clone(),
             cert_health,
+            connection_counters: reverse_proxy::server::InFlightCounter::new(),
         });
 
         let (addr, handle) = reverse_proxy::health::start_health_check_listener(

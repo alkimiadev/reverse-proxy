@@ -130,6 +130,7 @@ pub enum AcceptTlsError {
 
 pub struct InFlightCounter {
     count: AtomicUsize,
+    upgraded: AtomicUsize,
 }
 
 struct InFlightGuard(Arc<InFlightCounter>);
@@ -151,6 +152,7 @@ impl InFlightCounter {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             count: AtomicUsize::new(0),
+            upgraded: AtomicUsize::new(0),
         })
     }
 
@@ -168,6 +170,22 @@ impl InFlightCounter {
 
     pub fn count(&self) -> usize {
         self.count.load(Ordering::SeqCst)
+    }
+
+    pub fn increment_upgraded(&self) {
+        self.upgraded.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn decrement_upgraded(&self) {
+        self.upgraded.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub fn upgraded_count(&self) -> usize {
+        self.upgraded.load(Ordering::SeqCst)
+    }
+
+    pub fn upgraded_is_zero(&self) -> bool {
+        self.upgraded_count() == 0
     }
 }
 
@@ -205,15 +223,17 @@ impl ConnectionSemaphore {
 /// dropping the permit (review #011 C1).
 pub struct SpliceTracker {
     idle_state: Arc<IdleState>,
+    upgraded: Option<Arc<InFlightCounter>>,
     count: tokio::sync::watch::Sender<usize>,
 }
 
 pub type SpliceTrackerHandle = Arc<SpliceTracker>;
 
 impl SpliceTracker {
-    pub(crate) fn new(idle_state: Arc<IdleState>) -> Self {
+    pub(crate) fn new(idle_state: Arc<IdleState>, upgraded: Option<Arc<InFlightCounter>>) -> Self {
         Self {
             idle_state,
+            upgraded,
             count: tokio::sync::watch::Sender::new(0),
         }
     }
@@ -221,6 +241,9 @@ impl SpliceTracker {
     pub fn register(self: &Arc<Self>) -> SpliceGuard {
         self.count.send_modify(|count| *count += 1);
         self.idle_state.in_flight.fetch_add(1, Ordering::SeqCst);
+        if let Some(upgraded) = &self.upgraded {
+            upgraded.increment_upgraded();
+        }
         SpliceGuard {
             tracker: self.clone(),
         }
@@ -247,6 +270,9 @@ impl Drop for SpliceGuard {
     fn drop(&mut self) {
         self.tracker.count.send_modify(|count| *count -= 1);
         self.tracker.idle_state.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if let Some(upgraded) = &self.tracker.upgraded {
+            upgraded.decrement_upgraded();
+        }
         self.tracker.idle_state.touch();
     }
 }
@@ -464,7 +490,7 @@ pub async fn serve_https_listener(
                 };
 
                 tokio::spawn(async move {
-                    let _guard = InFlightGuard::new(in_flight.clone());
+                    let in_flight_guard = InFlightGuard::new(in_flight.clone());
                     let _permit = permit;
 
                     let tls_result = match accept_tls_with_timeout(
@@ -498,7 +524,10 @@ pub async fn serve_https_listener(
                     let splices = if is_h2 {
                         None
                     } else {
-                        Some(SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone())))
+                        Some(SpliceTrackerHandle::new(SpliceTracker::new(
+                            idle_state.clone(),
+                            Some(in_flight.clone()),
+                        )))
                     };
 
                     let svc = ConnectInfoService {
@@ -569,6 +598,8 @@ pub async fn serve_https_listener(
                             }
                         }
 
+                        drop(in_flight_guard);
+
                         if let Some(splices) = &splices {
                             splices.wait_until_idle().await;
                         }
@@ -600,6 +631,30 @@ pub async fn drain_in_flight(
             return in_flight.count.load(Ordering::SeqCst);
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+pub const UPGRADED_DRAIN_GRACE_SECS: u64 = 5;
+
+/// Drain policy for upgraded (spliced) connections: a short, fixed grace
+/// period independent of `shutdown_timeout_secs`. Ordinary HTTP connections
+/// drain via `drain_in_flight` first; spliced streams are never waited on
+/// through the generic path, so their lifetime cannot exhaust the HTTP grace.
+/// When this function returns, surviving splices are force-closed by process
+/// exit (the runtime is torn down right after in `main`).
+pub async fn drain_upgraded_connections(
+    in_flight: &Arc<InFlightCounter>,
+    grace: Duration,
+) -> usize {
+    let start = std::time::Instant::now();
+    loop {
+        if in_flight.upgraded_is_zero() {
+            return 0;
+        }
+        if start.elapsed() >= grace {
+            return in_flight.upgraded_count();
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -902,16 +957,19 @@ mod tests {
     #[tokio::test]
     async fn splice_tracker_register_and_drop_updates_counts() {
         let idle_state = Arc::new(IdleState::new());
-        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        let upgraded = InFlightCounter::new();
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone(), Some(upgraded.clone())));
         assert_eq!(tracker.active_count(), 0);
 
         let guard = tracker.register();
         assert_eq!(tracker.active_count(), 1);
         assert_eq!(idle_state.in_flight(), 1);
+        assert_eq!(upgraded.upgraded_count(), 1);
 
         drop(guard);
         assert_eq!(tracker.active_count(), 0);
         assert_eq!(idle_state.in_flight(), 0);
+        assert_eq!(upgraded.upgraded_count(), 0);
 
         tracker.wait_until_idle().await;
     }
@@ -919,7 +977,8 @@ mod tests {
     #[tokio::test]
     async fn splice_tracker_wait_returns_immediately_when_idle() {
         let idle_state = Arc::new(IdleState::new());
-        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        let tracker =
+            SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone(), Some(InFlightCounter::new())));
         let start = Instant::now();
         tracker.wait_until_idle().await;
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -928,7 +987,8 @@ mod tests {
     #[tokio::test]
     async fn splice_tracker_wait_blocks_until_all_guards_dropped() {
         let idle_state = Arc::new(IdleState::new());
-        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        let tracker =
+            SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone(), Some(InFlightCounter::new())));
         let guard = tracker.register();
 
         let waiter = tokio::spawn({
@@ -951,7 +1011,8 @@ mod tests {
     #[tokio::test]
     async fn splice_tracker_keeps_idle_watchdog_blocked() {
         let idle_state = Arc::new(IdleState::new());
-        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone()));
+        let tracker =
+            SpliceTrackerHandle::new(SpliceTracker::new(idle_state.clone(), Some(InFlightCounter::new())));
         let _guard = tracker.register();
 
         let result = tokio::time::timeout(
@@ -1211,25 +1272,28 @@ mod tests {
     async fn ws_e2e_serve(
         router: Router,
         conn_sem: Arc<ConnectionSemaphore>,
+        idle_timeout: Duration,
     ) -> (
         std::net::SocketAddr,
+        Arc<InFlightCounter>,
         tokio::sync::watch::Sender<bool>,
         tokio::task::JoinHandle<()>,
     ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let in_flight = InFlightCounter::new();
         let handle = tokio::spawn(serve_https_listener(
             listener,
             test_tls_acceptor(),
             router,
             shutdown_rx,
-            InFlightCounter::new(),
-            Duration::from_secs(2),
+            in_flight.clone(),
+            idle_timeout,
             Duration::from_secs(10),
             conn_sem,
         ));
-        (addr, shutdown_tx, handle)
+        (addr, in_flight, shutdown_tx, handle)
     }
 
     #[tokio::test]
@@ -1241,8 +1305,8 @@ mod tests {
         let router = ws_e2e_proxy_router(upstream);
 
         let conn_sem = ConnectionSemaphore::new(1);
-        let (proxy_addr, shutdown_tx, listener_task) =
-            ws_e2e_serve(router, conn_sem.clone()).await;
+        let (proxy_addr, in_flight, shutdown_tx, listener_task) =
+            ws_e2e_serve(router, conn_sem.clone(), Duration::from_secs(2)).await;
 
         let connector = TlsConnector::from(test_client_tls_config());
         let server_name =
@@ -1283,6 +1347,18 @@ mod tests {
         assert!(head.contains("sec-websocket-accept"), "head:\n{head}");
         assert!(!head.contains("server:"), "head must not relay server:\n{head}");
 
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            in_flight.count(),
+            0,
+            "spliced connection must not hold the generic in-flight counter after the HTTP serve phase"
+        );
+        assert_eq!(
+            in_flight.upgraded_count(),
+            1,
+            "spliced connection must be accounted under upgraded_connections"
+        );
+
         tls_stream.write_all(b"proxy-echo-payload").await.unwrap();
         let mut echoed = Vec::new();
         while echoed.len() < b"proxy-echo-payload".len() {
@@ -1302,6 +1378,11 @@ mod tests {
             .await
             .expect("semaphore permit must be released after splice teardown")
             .expect("acquire must succeed");
+        assert_eq!(
+            in_flight.upgraded_count(),
+            0,
+            "upgraded_count must return to zero after splice teardown"
+        );
         drop(shutdown_tx);
         listener_task.abort();
     }
@@ -1315,8 +1396,8 @@ mod tests {
         let router = ws_e2e_proxy_router(format!("127.0.0.1:{dead_port}"));
 
         let conn_sem = ConnectionSemaphore::new(1);
-        let (proxy_addr, shutdown_tx, listener_task) =
-            ws_e2e_serve(router, conn_sem.clone()).await;
+        let (proxy_addr, _in_flight, shutdown_tx, listener_task) =
+            ws_e2e_serve(router, conn_sem.clone(), Duration::from_secs(2)).await;
 
         let connector = TlsConnector::from(test_client_tls_config());
         let server_name =
@@ -1363,5 +1444,185 @@ mod tests {
             .expect("acquire must succeed");
         drop(shutdown_tx);
         listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h1_spliced_stream_survives_idle_and_header_timeouts_while_exchanging_frames() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsConnector;
+
+        let idle_timeout = Duration::from_millis(200);
+        let (upstream, upstream_echo) = spawn_ws_echo_upstream().await;
+        let router = ws_e2e_proxy_router(upstream);
+
+        let conn_sem = ConnectionSemaphore::new(1);
+        let (proxy_addr, in_flight, shutdown_tx, listener_task) =
+            ws_e2e_serve(router, conn_sem.clone(), idle_timeout).await;
+
+        let connector = TlsConnector::from(test_client_tls_config());
+        let server_name =
+            rustls::pki_types::ServerName::try_from("test.local".to_string()).unwrap();
+
+        let mut tls_stream = loop {
+            let attempt = tokio::net::TcpStream::connect(proxy_addr).await.unwrap();
+            match connector.connect(server_name.clone(), attempt).await {
+                Ok(stream) => break stream,
+                Err(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+            }
+        };
+
+        tls_stream
+            .write_all(
+                b"GET /-/ws HTTP/1.1\r\nhost: example.com\r\n\
+                  upgrade: websocket\r\nconnection: Upgrade\r\n\
+                  sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  sec-websocket-version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+
+        let mut response_head = Vec::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let read = tls_stream.read(&mut chunk).await.unwrap();
+            response_head.extend_from_slice(&chunk[..read]);
+            if response_head.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let head = String::from_utf8_lossy(&response_head).to_ascii_lowercase();
+        assert!(
+            head.starts_with("http/1.1 101 switching protocols"),
+            "expected 101, got:\n{head}"
+        );
+
+        async fn read_exact_frame(stream: &mut tokio_rustls::client::TlsStream<tokio::net::TcpStream>, wanted: usize, chunk: &mut [u8]) {
+            let mut got = 0;
+            while got < wanted {
+                let n = tokio::time::timeout(Duration::from_secs(2), stream.read(chunk))
+                    .await
+                    .expect("frame read timed out")
+                    .expect("proxy closed the spliced stream mid-frame");
+                assert!(n > 0, "spliced stream was closed by the proxy");
+                got += n;
+            }
+        }
+
+        for i in 0..15u32 {
+            let payload = format!("frame-{i}");
+            tls_stream.write_all(payload.as_bytes()).await.unwrap();
+            read_exact_frame(&mut tls_stream, payload.len(), &mut chunk).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        let total_idle_cycles = idle_timeout * 4;
+        tokio::time::sleep(total_idle_cycles).await;
+
+        tls_stream.write_all(b"after-idle-window").await.unwrap();
+        read_exact_frame(&mut tls_stream, b"after-idle-window".len(), &mut chunk).await;
+
+        assert_eq!(
+            in_flight.count(),
+            0,
+            "active spliced stream must not hold the generic in-flight counter"
+        );
+        assert_eq!(
+            in_flight.upgraded_count(),
+            1,
+            "active spliced stream must be counted under upgraded_connections"
+        );
+
+        let still_held = tokio::time::timeout(Duration::from_millis(250), conn_sem.acquire_owned()).await;
+        assert!(
+            still_held.is_err(),
+            "spliced stream must keep its connection semaphore slot while open"
+        );
+
+        drop(tls_stream);
+
+        tokio::time::timeout(Duration::from_secs(5), upstream_echo)
+            .await
+            .expect("upstream echo should end after client teardown")
+            .unwrap();
+
+        let released = tokio::time::timeout(Duration::from_secs(5), conn_sem.acquire_owned())
+            .await
+            .expect("permit must be released after teardown")
+            .expect("acquire must succeed");
+        drop(released);
+        drop(shutdown_tx);
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn drain_upgraded_returns_immediately_when_no_splices() {
+        let counter = InFlightCounter::new();
+        let start = Instant::now();
+        let remaining = drain_upgraded_connections(&counter, Duration::from_secs(5)).await;
+        assert_eq!(remaining, 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "idle counter must not consume the grace period"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_upgraded_unblocks_as_soon_as_splices_release() {
+        let counter = InFlightCounter::new();
+        let idle_state = Arc::new(IdleState::new());
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(
+            idle_state,
+            Some(counter.clone()),
+        ));
+        let guard = tracker.register();
+
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            drop(guard);
+        });
+
+        let start = Instant::now();
+        let remaining = drain_upgraded_connections(&counter, Duration::from_secs(5)).await;
+        drop(dropper);
+        assert_eq!(remaining, 0);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "drain should complete on splice release, well before the grace period"
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_upgraded_expires_after_grace_with_live_splice() {
+        let counter = InFlightCounter::new();
+        let idle_state = Arc::new(IdleState::new());
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(
+            idle_state,
+            Some(counter.clone()),
+        ));
+        let _guard = tracker.register();
+
+        let start = Instant::now();
+        let remaining = drain_upgraded_connections(&counter, Duration::from_millis(200)).await;
+        assert_eq!(remaining, 1, "live splice must be reported as force-closed");
+        assert!(start.elapsed() >= Duration::from_millis(200));
+    }
+
+    #[tokio::test]
+    async fn ordinary_http_drain_is_not_blocked_by_live_upgraded_connections() {
+        let counter = InFlightCounter::new();
+        let idle_state = Arc::new(IdleState::new());
+        let tracker = SpliceTrackerHandle::new(SpliceTracker::new(
+            idle_state,
+            Some(counter.clone()),
+        ));
+        let _guard = tracker.register();
+
+        let start = Instant::now();
+        let remaining = drain_in_flight(&counter, Duration::from_secs(30)).await;
+        assert_eq!(remaining, 0, "upgraded connections must be excluded from the HTTP drain");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "a long-lived websocket must not consume the HTTP shutdown grace period"
+        );
     }
 }

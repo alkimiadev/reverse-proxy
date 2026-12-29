@@ -386,11 +386,25 @@ On SIGTERM or SIGINT, the proxy performs a graceful shutdown:
    force-close. Server tasks are joined (not aborted) so that in-flight
    requests can drain normally. Only after the timeout expires are remaining
    tasks aborted.
-4. **Force-close remaining connections** — After the timeout, any remaining
+4. **Drain upgraded (websocket/spliced) connections on a separate grace** —
+   Spliced upgrade streams are tracked under their own counter
+   (`upgraded_connections`, reported on `/admin/status`) and are **excluded**
+   from the generic in-flight drain in step 3: the connection task drops the
+   generic in-flight counter when the HTTP serve phase ends and the splice
+   lifetime is accounted only under the splice counter. After the HTTP drain,
+   the proxy waits up to a short, fixed grace of **5 seconds**
+   (`UPGRADED_DRAIN_GRACE_SECS`) for upgraded streams to close naturally.
+   This grace is deliberate and independent of `shutdown_timeout_secs`, so a
+   server with long-lived websockets no longer exhausts the generic HTTP
+   drain timeout on every restart, and the HTTP drain never waits on spliced
+   streams. When the grace expires, any surviving splices are force-closed by
+   process exit (dropping the spliced `copy_bidirectional` tasks closes both
+   sockets).
+5. **Force-close remaining connections** — After the timeout, any remaining
    connections are forcefully closed via TCP RST.
-5. **Cancel background tasks** — ACME renewal tasks, rate limiter eviction task,
+6. **Cancel background tasks** — ACME renewal tasks, rate limiter eviction task,
    and rate limiter eviction task are all cancelled.
-6. **Exit with code 0**.
+7. **Exit with code 0**.
 
 The `shutdown_timeout_secs` is configurable in StaticConfig (default: 30
 seconds). See config.md for details.
@@ -418,6 +432,45 @@ configured at or above the real ceiling, guaranteeing `EMFILE` under load
 
 A soft limit at or below the Docker default (1024) also triggers a prominent
 startup warning even when the budget fits.
+
+### Upgraded (websocket) connection accounting
+
+Each spliced upgrade stream is counted as a regular connection under the
+single `max_connections` semaphore (the connection task holds its permit for
+the entire splice lifetime) and additionally reported as
+`upgraded_connections` on `/admin/status`. A decision was made on review #011
+W2 not to add a dedicated `max_upgraded_connections` cap; the accounting
+rationale:
+
+- **Per-splice FD cost is 2, not 1**: besides the client TLS socket, every
+  successful upgrade opens a **dedicated** upstream TCP connection (never
+  pooled), which lives exactly as long as the splice. So a spliced stream
+  consumes one client FD plus one upstream FD.
+- **Upgraded connections are still bounded by `max_connections`**: the
+  semaphore slot is held for the splice lifetime (verified by an e2e test),
+  so the total WS client-FD cost never exceeds `max_connections`, with a
+  same-number of upstream FDs in the worst (all-upgraded) case.
+- **Headroom is not trivially exhausted** at the recommended baselines:
+  with `nofile=8192` and `max_connections=1024`, the all-upgraded worst case
+  needs ~2 × 1024 + 64 reserved + small fixed overhead (listeners, log file,
+  ACME, upstream pool ≤ 10/host) ≈ 2.2k FDs — well under half the limit.
+- **The risk zone is a Docker-default `nofile=1024` deployment packing
+  `max_connections` near the budget-check boundary** (e.g. 960). There the
+  all-upgraded worst case would exceed the limit long before it does for
+  plain HTTP; this is exactly the condition `warn_if_default_nofile`
+  warns about at startup, and the remedy is the documented one: raise
+  `nofile` to the recommended 8192 or lower `max_connections`.
+- A separate static cap would need a new `StaticConfig` field, validation,
+  and mid-handshake enforcement (either a refusal window racing the 101
+  relay or an accounting check before the upstream connect), for a limit
+  that the existing semaphore plus the FD-budget check already bound in
+  every configuration that passes the current guard.
+
+Operators can observe the upgraded share at runtime via
+`upgraded_connections` on `/admin/status`; if a deployment actually
+approaches the configured ceiling with long-lived websockets, raise `nofile`
+(recommended baselines below) — the same remedy as for any other
+connection-heavy traffic shape.
 
 ### Recommended baselines
 
