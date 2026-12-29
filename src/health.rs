@@ -66,12 +66,22 @@ mod tests {
     use std::time::Instant;
     use crate::admin::auth::load_admin_key;
     use crate::config::{test_fixtures, ConfigReloadHandle};
+    use crate::server::InFlightCounter;
     use crate::tls::cert_health::TlsCertHealth;
 
     fn build_admin_state(
         dir: &tempfile::TempDir,
         key_hash_arc: Arc<ArcSwap<[u8; 32]>>,
         cert_health: Arc<TlsCertHealth>,
+    ) -> Arc<AdminState> {
+        build_admin_state_with_counters(dir, key_hash_arc, cert_health, InFlightCounter::new())
+    }
+
+    fn build_admin_state_with_counters(
+        dir: &tempfile::TempDir,
+        key_hash_arc: Arc<ArcSwap<[u8; 32]>>,
+        cert_health: Arc<TlsCertHealth>,
+        counters: Arc<InFlightCounter>,
     ) -> Arc<AdminState> {
         let config_arc = Arc::new(ArcSwap::from_pointee(test_fixtures::test_dynamic_config()));
         let static_config = test_fixtures::test_static_config();
@@ -83,6 +93,7 @@ mod tests {
             start_time: Instant::now(),
             key_hash: key_hash_arc.clone(),
             cert_health,
+            connection_counters: counters,
         })
     }
 
@@ -457,6 +468,49 @@ upstream = "127.0.0.1:8080"
         assert!(body["last_acme_event"].is_null());
         assert!(body["last_acme_error"].is_null());
         assert_eq!(body["renewal_active"], false);
+
+        handle.abort();
+    }
+
+    #[tokio::test]
+    async fn test_admin_status_reports_connection_counters() {
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("admin-key");
+        std::fs::write(&key_path, "counters-status-key").unwrap();
+        let key_hash = load_admin_key(key_path.to_str().unwrap()).unwrap().unwrap();
+        let key_hash_arc = Arc::new(ArcSwap::from_pointee(key_hash));
+
+        let counters = InFlightCounter::new();
+        counters.increment();
+        counters.increment_upgraded();
+        counters.increment_upgraded();
+
+        let counters_reported = counters.clone();
+        let (addr, handle) = start_health_check_listener(
+            0,
+            Some(build_admin_state_with_counters(
+                &dir,
+                key_hash_arc.clone(),
+                Arc::new(TlsCertHealth::new()),
+                counters_reported,
+            )),
+            Some(key_hash_arc),
+        )
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/admin/status", addr.port()))
+            .header("Authorization", "Bearer counters-status-key")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["in_flight_connections"], 1);
+        assert_eq!(body["upgraded_connections"], 2);
 
         handle.abort();
     }

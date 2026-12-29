@@ -10,6 +10,7 @@ use rand::RngCore;
 use serde::Serialize;
 
 use crate::config::ConfigReloadHandle;
+use crate::server::InFlightCounter;
 use crate::tls::cert_health::{AcmeEventInfo, TlsCertHealth};
 
 #[derive(Clone)]
@@ -19,6 +20,7 @@ pub struct AdminState {
     pub start_time: Instant,
     pub key_hash: Arc<ArcSwap<[u8; 32]>>,
     pub cert_health: Arc<TlsCertHealth>,
+    pub connection_counters: Arc<InFlightCounter>,
 }
 
 #[derive(Serialize)]
@@ -33,6 +35,8 @@ pub struct StatusResponse {
     pub status: &'static str,
     pub uptime_secs: u64,
     pub sites: usize,
+    pub in_flight_connections: usize,
+    pub upgraded_connections: usize,
     pub days_to_expiry: Option<i64>,
     pub last_acme_event: Option<AcmeEventInfo>,
     pub last_acme_error: Option<AcmeEventInfo>,
@@ -116,6 +120,8 @@ pub async fn status_handler(State(state): State<Arc<AdminState>>) -> impl IntoRe
             status: "ok",
             uptime_secs,
             sites: config.sites.len(),
+            in_flight_connections: state.connection_counters.count(),
+            upgraded_connections: state.connection_counters.upgraded_count(),
             days_to_expiry: state.cert_health.days_to_expiry(),
             last_acme_event: state.cert_health.last_acme_event(),
             last_acme_error: state.cert_health.last_acme_error(),

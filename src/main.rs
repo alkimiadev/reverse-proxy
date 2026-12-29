@@ -18,7 +18,8 @@ use reverse_proxy::logging;
 use reverse_proxy::proxy::{build_router, create_client_tls_config, create_http_client, ProxyState};
 use reverse_proxy::rate_limit::{start_eviction_task, RateLimiter};
 use reverse_proxy::server::{
-    drain_in_flight, serve_https_listener, ConnectionSemaphore, InFlightCounter,
+    drain_in_flight, drain_upgraded_connections, serve_https_listener,
+    ConnectionSemaphore, InFlightCounter, UPGRADED_DRAIN_GRACE_SECS,
 };
 use reverse_proxy::shutdown::GracefulShutdown;
 use reverse_proxy::tls::acceptor::{setup_tls, TlsMode};
@@ -124,6 +125,7 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
         None
     };
 
+    let in_flight = InFlightCounter::new();
     let start_time = Instant::now();
     let cert_health = Arc::new(TlsCertHealth::new());
     let key_hash_arc = admin_auth.as_ref().map(|auth| {
@@ -137,6 +139,7 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
             start_time,
             key_hash: key_hash_arc.as_ref().unwrap().clone(),
             cert_health: cert_health.clone(),
+            connection_counters: in_flight.clone(),
         })
     });
 
@@ -233,10 +236,9 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
         shutdown.subscribe(),
     );
 
-    let app = build_router(proxy_state.clone(), config_arc.clone(), rate_limiter);
-
-    let in_flight = InFlightCounter::new();
     let conn_sem = ConnectionSemaphore::new(loaded_config.static_config.max_connections);
+
+    let app = build_router(proxy_state.clone(), config_arc.clone(), rate_limiter);
 
     info!(
         max_connections = conn_sem.max_connections(),
@@ -301,6 +303,21 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
         );
     } else {
         info!("all in-flight requests completed");
+    }
+
+    let upgraded_remaining = drain_upgraded_connections(
+        &in_flight,
+        std::time::Duration::from_secs(UPGRADED_DRAIN_GRACE_SECS),
+    )
+    .await;
+    if upgraded_remaining > 0 {
+        warn!(
+            remaining = upgraded_remaining,
+            grace_secs = UPGRADED_DRAIN_GRACE_SECS,
+            "upgraded connection drain grace expired, force-closing upgraded connections"
+        );
+    } else {
+        info!("all upgraded connections drained (or none were open)");
     }
 
     Ok(())
