@@ -445,6 +445,7 @@ mod tests {
                 upstream_scheme: "http".to_string(),
                 upstream_connect_timeout_secs: 5,
                 upstream_request_timeout_secs: 60,
+                enable_websockets: false,
             }],
             RateLimitConfig {
                 requests_per_second: 10,
@@ -712,6 +713,7 @@ mod tests {
                     upstream_scheme: "http".to_string(),
                     upstream_connect_timeout_secs: 5,
                     upstream_request_timeout_secs: 60,
+                    enable_websockets: false,
                 }],
             },
             ListenerConfig {
@@ -725,6 +727,7 @@ mod tests {
                     upstream_scheme: "http".to_string(),
                     upstream_connect_timeout_secs: 5,
                     upstream_request_timeout_secs: 60,
+                    enable_websockets: false,
                 }],
             },
         ];
@@ -1144,6 +1147,7 @@ mod tests {
                 upstream_scheme: "http".to_string(),
                 upstream_connect_timeout_secs: 5,
                 upstream_request_timeout_secs: 60,
+                enable_websockets: false,
             }],
             make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
         );
@@ -1285,6 +1289,7 @@ mod tests {
                 upstream_scheme: "http".to_string(),
                 upstream_connect_timeout_secs: 5,
                 upstream_request_timeout_secs: 60,
+                enable_websockets: false,
             }],
             make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
         );
@@ -1315,6 +1320,7 @@ mod tests {
                 upstream_scheme: "http".to_string(),
                 upstream_connect_timeout_secs: 5,
                 upstream_request_timeout_secs: 60,
+                enable_websockets: false,
             }],
             make_manual_tls(cert_path.to_str().unwrap(), key_path.to_str().unwrap()),
         );
@@ -1503,6 +1509,7 @@ mod tests {
                         upstream_scheme: "http".to_string(),
                         upstream_connect_timeout_secs: 5,
                         upstream_request_timeout_secs: 60,
+                        enable_websockets: false,
                     }],
                 },
                 ListenerConfig {
@@ -1516,6 +1523,7 @@ mod tests {
                         upstream_scheme: "http".to_string(),
                         upstream_connect_timeout_secs: 5,
                         upstream_request_timeout_secs: 60,
+                        enable_websockets: false,
                     }],
                 },
                 ListenerConfig {
@@ -1529,6 +1537,7 @@ mod tests {
                         upstream_scheme: "http".to_string(),
                         upstream_connect_timeout_secs: 5,
                         upstream_request_timeout_secs: 60,
+                        enable_websockets: false,
                     }],
                 },
             ],

@@ -162,6 +162,22 @@ connections immediately.
 | `upstream_scheme` | `"http"` or `"https"` | Protocol for upstream connection (default: `"http"`) |
 | `upstream_connect_timeout_secs` | `u64` | TCP connect timeout in seconds (default: `5`; see ADR-015, ADR-017) |
 | `upstream_request_timeout_secs` | `u64` | Full request timeout in seconds (default: `60`; see ADR-015, ADR-017) |
+| `enable_websockets` | `bool` | Websocket / 101-upgrade handling for this site (default: `false`; see note below) |
+
+**Note on `enable_websockets`**: This field is per-site (in `SiteConfig`,
+hot-reloadable) rather than a global static flag because websocket passthrough
+is a per-backend property — Gitea needs it, static sites do not — and
+following the per-site pattern of the timeout fields (ADR-015). While the
+upgrade core does not exist yet, the flag gates nothing on the forward path:
+with `false` (the current default) the request is handled exactly as before
+(hop-by-hop `Connection`/`Upgrade` headers are stripped and the request is
+forwarded, so the upstream answers 405/426). With `true`, upgrade-shaped
+requests (h1 `Connection: Upgrade` + `Upgrade` header, `CONNECT`, or h2
+extended CONNECT) receive a clean refusal built by `refuse_upgrade()` —
+`501 Not Implemented` for upgrade requests, `405 Method Not Allowed` for plain
+`CONNECT` — plus a coalesced WARN (`UPGRADE_REFUSED`, one per host+path per
+minute) alongside the usual per-request REQUEST log line. When the h1/h2
+upgrade cores land, `true` will switch these requests to passthrough instead.
 
 Sites are defined per listener in the `[[listeners]]` entries for organizational
 purposes, but at runtime they are collected into a single global routing table
@@ -198,6 +214,7 @@ Phase 2.
 | `sites[].upstream_scheme` | `String` | `"http"` | No |
 | `sites[].upstream_connect_timeout_secs` | `u64` | `5` | No |
 | `sites[].upstream_request_timeout_secs` | `u64` | `60` | No |
+| `sites[].enable_websockets` | `bool` | `false` | No |
 | `rate_limit.requests_per_second` | `u32` | — | Yes |
 | `rate_limit.burst` | `u32` | — | Yes |
 | `body.limit_bytes` | `u64` | — | Yes |
@@ -349,6 +366,7 @@ upstream = "127.0.0.1:3000"
 upstream_scheme = "http"
 # upstream_connect_timeout_secs = 5    # Default: 5s
 # upstream_request_timeout_secs = 60    # Default: 60s
+# enable_websockets = false             # Websocket upgrade handling (default: false)
 
 # Listener 2: alk.dev on its own IP with a manual certificate
 [[listeners]]

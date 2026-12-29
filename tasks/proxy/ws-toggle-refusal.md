@@ -1,7 +1,7 @@
 ---
 id: proxy/ws-toggle-refusal
 name: Websocket config toggle, upgrade detection, and clean-refusal skeleton
-status: pending
+status: completed
 depends_on: []
 scope: narrow
 risk: low
@@ -67,6 +67,64 @@ falling back (regression detector).
 
 > To be filled by implementation agent
 
+- **Refusal code: `501 Not Implemented` chosen over `426 Upgrade Required`.**
+  Rationale: `426` instructs the client *to retry with an upgrade* — sending it
+  while we still refuse would produce a retry loop (extra fail2ban fuel, the
+  exact pathology from review #011). `501` honestly states the feature is not
+  implemented; clients that fall back to polling will do so after the first
+  attempt. `Acceptance: 501` carries no lie ("honest headers" only matter for
+  a 426 answer). Plain h1 `CONNECT` answers `405 Method Not Allowed` and h2
+  extended-CONNECT (`:protocol` present, detected via hyper's
+  `hyper::ext::Protocol` request extension which the h2 server inserts;
+  `enable_connect_protocol` is already on) answers `501` fast — never a hang.
+  No `Allow` header is emitted on the `405` (the proxy forwards arbitrary
+  methods, so an authoritative Allow list does not exist).
+- **Config-field placement: per-site (`SiteConfig`, dynamic), not a global
+  StaticConfig field.** Rationale: websocket passthrough is a per-backend
+  property (Gitea needs it, static sites don't), the field is trivially
+  serde-defaultable like the per-site timeout fields of review #007/ADR-015,
+  and per-site makes it hot-reloadable via admin/SIGHUP reload. Wiring was also
+  strictly simpler: the handler already has `site` from `config.lookup()` at
+  the detection point, whereas a static field would have required threading
+  `StaticConfig` into `ProxyState`/router state. `#[serde(default)]` (=
+  `false`) keeps old configs parsing unchanged; a `bool` needs no extra
+  validation rule.
+- **Toggle semantics while the upgrade core is absent**: `false` (default) →
+  byte-identical to today (strip + forward; no new responses, verified by
+  tests asserting the legacy forward path incl. hop-by-hop stripping).
+  `true` → all upgrade-shaped requests are answered by `refuse_upgrade()`
+  (501/405) instead of forwarding to the upstream; this replaces the noisy
+  upstream 405/426 with a clean local refusal and is what the h1/h2 cores will
+  replace once they land.
+- **Log noise (S2)**: refusals are REQUEST-logged like every proxied request;
+  additionally a coalesced `UPGRADE_REFUSED` WARN (host+path key, 60 s
+  window, std-Mutex map capped at 4096 entries with window-based retain
+  sweep) fires once per key per window. Detection intent is attached to the
+  request as an `UpgradeIntent` extension (pre-strip, before
+  `remove_hop_by_hop`) so the upgrade core can branch without re-parsing.
+
 ## Summary
 
 > To be filled on completion
+
+- `SiteConfig.enable_websockets: bool` added (`#[serde(default)]` =
+  `false`), documented in `docs/architecture/config.md` (SiteConfig table,
+  defaults table, TOML example + behavior note) and present in
+  `test_fixtures.rs`.
+- New `src/proxy/upgrade.rs`: `detect_upgrade_intent` (case-insensitive,
+  multi-token `Connection` matching incl. multiple header lines and
+  comma-separated tokens, requires both the `upgrade` Connection token and an
+  `Upgrade` header; `CONNECT` method detection), `refuse_upgrade()` (501 /
+  405 / 501-extended-connect, no hang path), `UpgradeIntent` request
+  extension, and `RefusalWarnCoalescer` (per host+path, 60 s). Detection runs
+  in `proxy_handler` before `inject_proxy_headers`/`remove_hop_by_hop`. New
+  `ProxyError::{UpgradeNotSupported, ConnectMethodNotAllowed}` wire refusals
+  into the structured-error path. `ProxyState` gained the coalescer (wired in
+  `main.rs` and tests).
+- Toggle-off path verified behavior-identical; toggle-on serves clean
+  refusals with REQUEST logging + coalesced WARN.
+- Verified: `cargo test` → 280 unit + 47 integration all green (baseline 254
+  + 45; +26 unit from `upgrade.rs`/handler tests, +2 integration), `cargo
+  clippy` → no new warnings (one pre-existing unrelated `useless_conversion`
+  in `src/main.rs:237` also present on main). `Cargo.toml`/`Cargo.lock` not
+  touched (no new deps).

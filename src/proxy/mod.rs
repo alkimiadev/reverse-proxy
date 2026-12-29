@@ -2,9 +2,11 @@ pub mod body_limit;
 pub mod error;
 pub mod handler;
 pub mod headers;
+pub mod upgrade;
 
 pub use crate::config::dynamic_config::normalize_host;
 pub use handler::{create_http_client, create_https_client, proxy_router, ProxyState};
+pub use upgrade::{detect_upgrade_intent, refuse_upgrade, RefusalWarnCoalescer, UpgradeIntent};
 
 use std::sync::Arc;
 

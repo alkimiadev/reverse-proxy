@@ -589,6 +589,93 @@ async fn spawn_echoing_upstream() -> helpers::http_test_helper::TestUpstream {
     .await
 }
 
+async fn spawn_upgrade_echoing_upstream() -> helpers::http_test_helper::TestUpstream {
+    helpers::http_test_helper::TestUpstream::spawn(|| {
+        Router::new().route(
+            "/ws-probe",
+            get(|req: axum::extract::Request| async move {
+                let connection = req.headers().get("connection").is_some();
+                let upgrade = req.headers().get("upgrade").is_some();
+                format!("connection={}|upgrade={}", connection, upgrade)
+            }),
+        )
+    })
+    .await
+}
+
+async fn start_ws_probe_proxy(sites: Vec<SiteConfig>) -> axum::Router {
+    let config = DynamicConfig::from_sites(
+        sites,
+        RateLimitConfig {
+            requests_per_second: 100,
+            burst: 100,
+        },
+        BodyConfig {
+            limit_bytes: 104857600,
+        },
+    );
+    let config_arc = Arc::new(ArcSwap::from_pointee(config));
+    let proxy_state = Arc::new(reverse_proxy::proxy::ProxyState {
+        config: config_arc.clone(),
+        http_client: reverse_proxy::proxy::create_http_client(),
+        https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+        ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
+    });
+    let rate_limiter = Arc::new(reverse_proxy::rate_limit::RateLimiter::new(config_arc.clone()));
+    reverse_proxy::proxy::build_router(proxy_state, config_arc, rate_limiter)
+}
+
+fn ws_probe_request(path: &str, upgrade_headers: bool) -> axum::http::Request<axum::body::Body> {
+    use axum::http::Request;
+    let mut builder = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header("host", "test.local");
+    if upgrade_headers {
+        builder = builder
+            .header("connection", "upgrade")
+            .header("upgrade", "websocket");
+    }
+    let mut req = builder.body(axum::body::Body::empty()).unwrap();
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        std::net::SocketAddr::from(([127, 0, 0, 1], 54323)),
+    ));
+    req
+}
+
+#[tokio::test]
+async fn test_proxy_strips_upgrade_headers_when_websockets_disabled() {
+    let upstream = spawn_upgrade_echoing_upstream().await;
+    let addr = format!("127.0.0.1:{}", upstream.addr.port());
+    let router = start_ws_probe_proxy(vec![make_site_config(&addr)]).await;
+
+    let resp = router.oneshot(ws_probe_request("/ws-probe", true)).await.unwrap();
+    assert!(resp.status() == axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert_eq!(body, "connection=false|upgrade=false");
+
+    let _ = upstream.shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn test_proxy_refuses_upgrade_request_when_websockets_enabled() {
+    let upstream = spawn_upgrade_echoing_upstream().await;
+    let addr = format!("127.0.0.1:{}", upstream.addr.port());
+    let site = SiteConfig {
+        enable_websockets: true,
+        ..make_site_config(&addr)
+    };
+    let router = start_ws_probe_proxy(vec![site]).await;
+
+    let resp = router.oneshot(ws_probe_request("/ws-probe", true)).await.unwrap();
+    assert!(resp.status() == axum::http::StatusCode::NOT_IMPLEMENTED);
+    let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+    assert_eq!(&body[..], b"Websocket Upgrade Not Supported");
+
+    let _ = upstream.shutdown_tx.send(());
+}
+
 fn make_site_config(upstream_addr: &str) -> SiteConfig {
     SiteConfig {
         host: "test.local".to_string(),
@@ -596,6 +683,7 @@ fn make_site_config(upstream_addr: &str) -> SiteConfig {
         upstream_scheme: "http".to_string(),
         upstream_connect_timeout_secs: 5,
         upstream_request_timeout_secs: 60,
+        enable_websockets: false,
     }
 }
 
@@ -618,7 +706,8 @@ fn make_https_test_proxy_state(upstream_addr: &str) -> Arc<reverse_proxy::proxy:
             upstream_addr,
         ))),
         http_client: reverse_proxy::proxy::create_http_client(),
-            https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+        https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+        ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
     })
 }
 
@@ -818,6 +907,7 @@ fn test_dynamic_config_with_limit(limit_bytes: u64) -> Arc<ArcSwap<DynamicConfig
         upstream_scheme: "http".to_string(),
         upstream_connect_timeout_secs: 5,
         upstream_request_timeout_secs: 60,
+        enable_websockets: false,
     }];
     let config = DynamicConfig::from_sites(
         sites,
@@ -1133,6 +1223,7 @@ mod idle_timeout_tests {
             upstream_scheme: "http".to_string(),
             upstream_connect_timeout_secs: 5,
             upstream_request_timeout_secs: 60,
+            enable_websockets: false,
         }];
         let config = DynamicConfig::from_sites(
             sites,
@@ -1148,7 +1239,8 @@ mod idle_timeout_tests {
         let proxy_state = Arc::new(reverse_proxy::proxy::ProxyState {
             config: config_arc.clone(),
             http_client: reverse_proxy::proxy::create_http_client(),
-        https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+            https_client: reverse_proxy::proxy::create_https_client().expect("https client"),
+            ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
         });
         let rate_limiter =
             Arc::new(reverse_proxy::rate_limit::RateLimiter::new(config_arc.clone()));

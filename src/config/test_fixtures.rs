@@ -37,6 +37,7 @@ pub fn test_dynamic_config() -> DynamicConfig {
             upstream_scheme: "http".to_string(),
             upstream_connect_timeout_secs: 5,
             upstream_request_timeout_secs: 60,
+            enable_websockets: false,
         }],
         RateLimitConfig {
             requests_per_second: 10,
