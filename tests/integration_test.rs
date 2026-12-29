@@ -1186,34 +1186,12 @@ async fn test_graceful_shutdown_with_health_check() {
 
 mod idle_timeout_tests {
     use super::*;
+    use crate::helpers::tls_harness::{connect_tls, make_test_tls_acceptor};
     use reverse_proxy::server::InFlightCounter;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
-
-    fn make_test_tls_acceptor() -> TlsAcceptor {
-        let mut params = rcgen::CertificateParams::new(vec!["test.local".to_string()]).unwrap();
-        params.distinguished_name = rcgen::DistinguishedName::new();
-        params
-            .distinguished_name
-            .push(rcgen::DnType::CommonName, "test.local");
-        let key_pair = rcgen::KeyPair::generate().unwrap();
-        let cert = params.self_signed(&key_pair).unwrap();
-        let cert_der = cert.der().clone();
-        let key_der = key_pair.serialize_der();
-        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
-
-        let server_config = reverse_proxy::tls::config::build_manual_server_config_from_certs(
-            vec![cert_der],
-            private_key,
-            reverse_proxy::tls::chain::DEFAULT_MAX_SERVED_CHAIN_CERTS,
-        )
-        .unwrap();
-        TlsAcceptor::from(Arc::new(server_config))
-    }
 
     fn make_proxy_router_with_upstream(
         upstream: String,
@@ -1314,75 +1292,6 @@ mod idle_timeout_tests {
         });
 
         (addr, in_flight, handle, shutdown_tx)
-    }
-
-    fn make_client_tls_config() -> Arc<rustls::ClientConfig> {
-        let mut roots = rustls::RootCertStore::empty();
-        let _ = roots.add(CertificateDer::from_slice(b"test".to_vec().as_slice()));
-        let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoVerifyVerifier))
-            .with_no_client_auth();
-        Arc::new(config)
-    }
-
-    #[derive(Debug)]
-    struct NoVerifyVerifier;
-
-    impl rustls::client::danger::ServerCertVerifier for NoVerifyVerifier {
-        fn verify_server_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _server_name: &rustls::pki_types::ServerName<'_>,
-            _ocsp_response: &[u8],
-            _now: rustls::pki_types::UnixTime,
-        ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-            Ok(rustls::client::danger::ServerCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            _message: &[u8],
-            _cert: &CertificateDer<'_>,
-            _dss: &rustls::DigitallySignedStruct,
-        ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-            Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-            vec![
-                rustls::SignatureScheme::RSA_PKCS1_SHA256,
-                rustls::SignatureScheme::ECDSA_NISTP256_SHA256,
-                rustls::SignatureScheme::RSA_PSS_SHA256,
-                rustls::SignatureScheme::RSA_PKCS1_SHA384,
-                rustls::SignatureScheme::ECDSA_NISTP384_SHA384,
-                rustls::SignatureScheme::RSA_PSS_SHA384,
-                rustls::SignatureScheme::RSA_PKCS1_SHA512,
-                rustls::SignatureScheme::RSA_PSS_SHA512,
-                rustls::SignatureScheme::ED25519,
-            ]
-        }
-    }
-
-    async fn connect_tls(addr: std::net::SocketAddr) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
-        let tcp_stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-        let server_name = rustls::pki_types::ServerName::try_from("test.local").unwrap();
-        let connector = tokio_rustls::TlsConnector::from(make_client_tls_config());
-        connector.connect(server_name, tcp_stream).await.unwrap()
     }
 
     #[tokio::test]
@@ -2505,5 +2414,326 @@ mod hsts_tests {
         assert!(body["last_acme_error"]["timestamp_secs"].is_number());
 
         handle.abort();
+    }
+}
+
+#[test]
+fn fail2ban_badbots_connect_failregex_keeps_ws_path_lookahead() {
+    const BADBOTS_FILTER: &str =
+        include_str!("../deploy/fail2ban/filter.d/reverse-proxy-badbots.conf");
+
+    let connect_line = BADBOTS_FILTER
+        .lines()
+        .find(|line| line.contains("(PROPFIND|CONNECT)"))
+        .expect("badbots filter must keep a failregex line covering CONNECT");
+
+    assert!(
+        connect_line.contains(r"(?!path=/-/ws\b)"),
+        "CONNECT failregex must keep the /-/ws negative lookahead to avoid self-banning the proxy's own websocket endpoints; line was: {connect_line}"
+    );
+    assert!(
+        connect_line.contains("client_ip=<HOST>"),
+        "CONNECT failregex must still anchor on the client_ip field; line was: {connect_line}"
+    );
+    assert!(
+        connect_line.contains(r"method=(PROPFIND|CONNECT)"),
+        "CONNECT failregex must still match CONNECT requests; line was: {connect_line}"
+    );
+}
+
+mod ws_upgrade_tests {
+    use super::*;
+    use crate::helpers::tls_harness;
+    use crate::helpers::ws_fixture;
+
+    const ECHO_TIMEOUT: Duration = Duration::from_secs(10);
+    const TEARDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+    const DEAD_UPSTREAM_PORT: u16 = 1;
+
+    async fn spawn_ws_proxy(
+        upstream: &str,
+        enable_websockets: bool,
+        max_connections: usize,
+    ) -> tls_harness::HttpsProxy {
+        let site = tls_harness::ws_site_config(upstream, enable_websockets);
+        tls_harness::HttpsProxy::spawn(site, max_connections).await
+    }
+
+    // S1: h1 Connection: Upgrade through the real TLS listener claims the
+    // upgrade, relays the upstream 101 handshake and splices the connection so
+    // websocket frames echoed by the upstream arrive back at the client verbatim.
+    #[tokio::test]
+    async fn h1_upgrade_echoes_websocket_frames_bidirectionally_through_tls_listener() {
+        let upstream_port = ws_fixture::spawn_ws_echo_upstream().await.port();
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{upstream_port}"),
+            true,
+            16,
+        )
+        .await;
+
+        let mut ws = ws_fixture::connect_websocket_through_proxy(
+            proxy.addr,
+            tls_harness::TEST_HOST,
+            "/-/ws",
+        )
+        .await;
+
+        ws_fixture::send_text(&mut ws, "frame-alpha").await;
+        assert_eq!(
+            ws_fixture::recv_text(&mut ws, ECHO_TIMEOUT).await,
+            "frame-alpha"
+        );
+
+        ws_fixture::send_binary(&mut ws, b"\x00\x01binary-frame").await;
+        assert_eq!(
+            ws_fixture::recv_binary(&mut ws, ECHO_TIMEOUT).await,
+            b"\x00\x01binary-frame"
+        );
+
+        ws_fixture::send_text(&mut ws, "frame-omega").await;
+        assert_eq!(
+            ws_fixture::recv_text(&mut ws, ECHO_TIMEOUT).await,
+            "frame-omega"
+        );
+    }
+
+    // S1 teardown, client direction: dropping the client mid-stream must end
+    // the splice and release the semaphore permit + in-flight slot (review
+    // #007 C1 / #011 C1 accounting).
+    #[tokio::test]
+    async fn ws_client_teardown_mid_stream_releases_permit_and_in_flight_slot() {
+        let upstream_port = ws_fixture::spawn_ws_echo_upstream().await.port();
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{upstream_port}"),
+            true,
+            1,
+        )
+        .await;
+
+        let mut ws = ws_fixture::connect_websocket_through_proxy(
+            proxy.addr,
+            tls_harness::TEST_HOST,
+            "/-/ws",
+        )
+        .await;
+
+        ws_fixture::send_text(&mut ws, "teardown-probe").await;
+        assert_eq!(
+            ws_fixture::recv_text(&mut ws, ECHO_TIMEOUT).await,
+            "teardown-probe",
+            "splice must be live before teardown"
+        );
+
+        drop(ws);
+
+        proxy.await_idle(TEARDOWN_TIMEOUT + ECHO_TIMEOUT).await;
+    }
+
+    // S1 teardown, upstream direction: an upstream that drops its end
+    // mid-stream must release the permit/in-flight slot and terminate the
+    // client connection.
+    #[tokio::test]
+    async fn ws_upstream_teardown_mid_stream_releases_permit_and_terminates_client() {
+        let upstream_port = ws_fixture::spawn_ws_echo_then_drop_upstream(1).await.port();
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{upstream_port}"),
+            true,
+            1,
+        )
+        .await;
+
+        let mut ws = ws_fixture::connect_websocket_through_proxy(
+            proxy.addr,
+            tls_harness::TEST_HOST,
+            "/-/ws",
+        )
+        .await;
+
+        ws_fixture::send_text(&mut ws, "only-echo-survives").await;
+        assert_eq!(
+            ws_fixture::recv_text(&mut ws, ECHO_TIMEOUT).await,
+            "only-echo-survives",
+            "first frame must round-trip before the upstream drops"
+        );
+
+        ws_fixture::send_text(&mut ws, "frame-into-the-void").await;
+        ws_fixture::expect_ws_termination(&mut ws, TEARDOWN_TIMEOUT + ECHO_TIMEOUT).await;
+
+        drop(ws);
+        proxy.await_idle(TEARDOWN_TIMEOUT + ECHO_TIMEOUT).await;
+    }
+
+    // S1: upgrade request to a dead upstream answers 502, lets the client
+    // close its socket cleanly (no hang, no upgrade) and releases the FD/permit.
+    #[tokio::test]
+    async fn ws_upgrade_to_dead_upstream_answers_502_closes_client_and_releases_resources() {
+        let proxy = spawn_ws_proxy(&format!("127.0.0.1:{DEAD_UPSTREAM_PORT}"), true, 1).await;
+
+        let mut tls_stream = tls_harness::connect_tls(proxy.addr).await;
+        use tokio::io::AsyncWriteExt;
+        tls_stream
+            .write_all(tls_harness::WS_HANDSHAKE_REQUEST)
+            .await
+            .unwrap();
+
+        let response = tls_harness::read_http_response(&mut tls_stream).await;
+        assert!(
+            response.starts_with("HTTP/1.1 502 Bad Gateway"),
+            "expected 502 for unreachable upstream, got:\n{response}"
+        );
+        assert!(
+            !response.to_ascii_lowercase().contains("101 switching protocols"),
+            "dead upstream must never yield a 101; got:\n{response}"
+        );
+
+        drop(tls_stream);
+
+        proxy.await_idle(TEARDOWN_TIMEOUT).await;
+    }
+
+    // S1: with enable_websockets = false the proxy strips the hop-by-hop
+    // upgrade headers and forwards as a plain request; the upstream's own
+    // 426 is relayed faithfully and a 101 is never served.
+    #[tokio::test]
+    async fn websockets_disabled_strips_upgrade_headers_and_relays_upstream_426() {
+        let upstream =
+            helpers::http_test_helper::TestUpstream::spawn(|| {
+                axum::Router::new().route(
+                    "/-/ws",
+                    get(|req: axum::extract::Request| async move {
+                        let connection = req.headers().get("connection").is_some();
+                        let upgrade = req.headers().get("upgrade").is_some();
+                        let body = format!("connection={connection}|upgrade={upgrade}");
+                        (axum::http::StatusCode::UPGRADE_REQUIRED, body)
+                    }),
+                )
+            })
+            .await;
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{}", upstream.addr.port()),
+            false,
+            16,
+        )
+        .await;
+
+        let mut tls_stream = tls_harness::connect_tls(proxy.addr).await;
+        use tokio::io::AsyncWriteExt;
+        tls_stream
+            .write_all(tls_harness::WS_HANDSHAKE_REQUEST)
+            .await
+            .unwrap();
+
+        let response = tls_harness::read_http_response(&mut tls_stream).await;
+        assert!(
+            response.starts_with("HTTP/1.1 426 Upgrade Required"),
+            "upstream status must be relayed faithfully (426), got:\n{response}"
+        );
+        assert!(
+            !response.to_ascii_lowercase().contains("101 switching protocols"),
+            "a 101 must never be served when websockets are disabled; got:\n{response}"
+        );
+        let body = response
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.trim())
+            .unwrap_or_default();
+        assert_eq!(
+            body, "connection=false|upgrade=false",
+            "upgrade headers must be stripped before forwarding; upstream saw: {response}"
+        );
+
+        drop(tls_stream);
+        proxy.await_idle(TEARDOWN_TIMEOUT).await;
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    // S1: an upgrade-shaped request targeted at a non-websocket route on a
+    // live upstream is claimed by the proxy and the upstream's normal status
+    // (200 here) is forwarded verbatim — no 101, no 501.
+    #[tokio::test]
+    async fn upgrade_request_to_non_ws_route_relays_upstream_status_faithfully() {
+        let upstream = helpers::http_test_helper::TestUpstream::spawn(|| {
+            axum::Router::new().route(
+                "/plain",
+                get(|| async { axum::http::StatusCode::OK }),
+            )
+        })
+        .await;
+        let proxy = spawn_ws_proxy(
+            &format!("127.0.0.1:{}", upstream.addr.port()),
+            true,
+            16,
+        )
+        .await;
+
+        let mut tls_stream = tls_harness::connect_tls(proxy.addr).await;
+        use tokio::io::AsyncWriteExt;
+        let request = b"GET /plain HTTP/1.1\r\nhost: test.local\r\n\
+             upgrade: websocket\r\nconnection: Upgrade\r\n\
+             sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             sec-websocket-version: 13\r\n\r\n";
+        tls_stream.write_all(request).await.unwrap();
+
+        let response = tls_harness::read_http_response(&mut tls_stream).await;
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK"),
+            "upstream status must be forwarded faithfully, got:\n{response}"
+        );
+        assert!(
+            !response.to_ascii_lowercase().contains("switching protocols"),
+            "a non-websocket route must never yield an upgrade; got:\n{response}"
+        );
+
+        drop(tls_stream);
+        proxy.await_idle(TEARDOWN_TIMEOUT).await;
+        let _ = upstream.shutdown_tx.send(());
+    }
+
+    // C2 interim (review #011): an extended CONNECT (:protocol: websocket) on
+    // an h2 connection must be refused fast and cleanly with today's default
+    // (501) — never a hang. Once RFC 8441 echo support lands
+    // (proxy/h2-extended-connect-websockets) this test should be extended
+    // there; the client-side h2 extended-CONNECT plumbing below is what gets
+    // reused.
+    #[tokio::test]
+    async fn h2_extended_connect_websocket_attempt_resolves_fast_with_default_refusal() {
+        let proxy = spawn_ws_proxy(&format!("127.0.0.1:{DEAD_UPSTREAM_PORT}"), true, 8).await;
+
+        let tls_stream = tls_harness::connect_tls_with_alpn(proxy.addr, Some(b"h2")).await;
+        assert_eq!(
+            tls_stream.get_ref().1.alpn_protocol(),
+            Some(&b"h2"[..]),
+            "test requires a real h2 connection"
+        );
+
+        let (mut sender, conn) = h2::client::handshake(tls_stream)
+            .await
+            .expect("h2 handshake");
+        tokio::spawn(conn);
+
+        let mut req = hyper::http::Request::builder()
+            .method("CONNECT")
+            .uri("https://test.local/-/ws")
+            .body(())
+            .unwrap();
+        req.extensions_mut()
+            .insert(h2::ext::Protocol::from_static("websocket"));
+
+        let start = std::time::Instant::now();
+        let (resp, _send_stream) = sender
+            .send_request(req, true)
+            .expect("send extended CONNECT");
+        let response = tokio::time::timeout(Duration::from_secs(3), resp)
+            .await
+            .expect("extended CONNECT must not hang; it refused fast with today's default");
+        let response = response.expect("h2 stream error");
+        let elapsed = start.elapsed();
+
+        assert_eq!(
+            response.status(),
+            axum::http::StatusCode::NOT_IMPLEMENTED,
+            "expected the fast 501 refusal on the h2 extended CONNECT"
+        );
+        assert!(elapsed < Duration::from_secs(3));
     }
 }
