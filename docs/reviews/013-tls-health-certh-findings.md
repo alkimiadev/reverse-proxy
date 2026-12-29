@@ -169,6 +169,34 @@ applying the rate limiter here too.
 CertH scores tracked externally; re-run the scan after W1 fix and after HSTS
 lands to confirm movement from A → A+ and to record the chain fix.
 
+---
+
+## Addendum — 2026-12-29 production diagnostic (resolves W1's open question, no code change yet)
+
+Ran the recommended diagnostic against production before decomposing this
+work; raw capture + full analysis recorded in the **system repo**
+(`dev1/tls-chain-diagnostic-2026-12-29.md` — production-specific detail
+deliberately kept out of this public repo).
+
+Outcome:
+
+- **Mode confirmed: ACME** (Let's Encrypt production directory via
+  rustls-acme) — the manual-mode bundle hypothesis W1 led with is **ruled
+  out** for the current deployment.
+- **Served chain is 4 certs**: leaf → LE intermediate → ISRG Root YE
+  (cross-signed by ISRG Root X2) → ISRG Root X2 (cross-signed by ISRG Root
+  X1). Handshake verifies fine (TLS 1.3, ECC chain).
+- Diagnosis: rustls-acme's `DirCache` relays the **untrimmed compatibility
+  chain as returned in the ACME order** — two of the four served certs are
+  trust anchors that a conforming server should not serve. "Chain too long"
+  is bundle content from the ACME path, not a manual-mode hygiene bug.
+
+**Rescoped fix**: primary fix becomes **chain trimming / trust-anchor
+dropping applied to the resolved (ACME or manual) cert before
+`ResolvesServerCert`** — never silently dropped, WARN with counts; a
+leaf-first ordering check and expiry warning for manual mode remain worth
+adding as hardening (review #006 §5.5) but are not what prod needs today.
+
 ## Recommended Fix Sequence
 
 1. **Diagnose W1** from production first (`openssl s_client -showcerts`) —

@@ -293,3 +293,29 @@ timeout path unless upgraded streams get their own drain policy). Body-limit
 (`src/proxy/body_limit.rs`) is wired only into the axum router
 (`src/proxy/mod.rs:26-34`), so a pre-router splice bypasses the 100 MiB cap
 naturally, satisfying the C1 constraint with no special-casing.
+
+---
+
+## Decomposition addendum — 2026-12-29 (operator decision: Option A)
+
+Ahead of task decomposition the operator has **selected Option A (hyper
+plumbing) over Option B (TCP-splice)**. Rationale: Option B's peek-and-splice
+runs on the raw accept stream and is inherently **h1-only** — it cannot serve
+RFC 8441 extended-CONNECT websockets over an h2 client connection, and h2
+client-side support is a firm requirement going forward. Consequences:
+
+- C2 is no longer a post-hoc "decide" item; **h2 extended-CONNECT support is
+  in scope as a first-class deliverable** (with a fast, clean refusal as a
+  documented interim fallback only if the underlying crates cannot support
+  it).
+- The addendum's material correction above remains central: with Option A the
+  fix must read upgrade intent **before** `remove_hop_by_hop` strips
+  `Connection`/`Upgrade`, and must deliberately re-inject those headers into
+  the dedicated upstream request.
+- All C1 preservation constraints carry over unchanged (Host rewrite, no
+  body-limit interaction, bounded drain, W2 accounting).
+
+Recommended decomposition (see `tasks/proxy/`): config toggle/refusal
+skeleton (S) → h1 upgrade core, Option A (L) → upgraded-connection
+accounting/drain (M) → test scaffolding + WS echo fixture (M, parallelizable)
+→ h2 extended-CONNECT (M).
