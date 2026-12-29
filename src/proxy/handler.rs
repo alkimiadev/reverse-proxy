@@ -13,6 +13,7 @@ use axum::Router;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use std::sync::Arc as StdArc;
 use tracing::{info, warn};
 
 use crate::config::dynamic_config::DynamicConfig;
@@ -21,11 +22,14 @@ use crate::log_upstream_error;
 use crate::proxy::error::ProxyError;
 use crate::proxy::headers::{inject_proxy_headers, remove_hop_by_hop};
 use crate::proxy::upgrade::{self, UpgradeIntent};
+use crate::proxy::upgrade_h1::{self, UpgradeHandshake};
+use crate::server::SpliceTracker;
 
 pub struct ProxyState {
     pub config: Arc<ArcSwap<DynamicConfig>>,
     pub http_client: Client<HttpConnector, Body>,
     pub https_client: Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>,
+    pub client_tls_config: StdArc<rustls::ClientConfig>,
     pub ws_refusal_coalescer: upgrade::RefusalWarnCoalescer,
 }
 
@@ -64,13 +68,31 @@ async fn proxy_handler(
     if req.extensions().get::<hyper::ext::Protocol>().is_some() {
         upgrade_intent.extended_connect = true;
     }
-    req.extensions_mut().insert(upgrade_intent);
+    req.extensions_mut().insert(upgrade_intent.clone());
 
     let upstream_scheme = site.upstream_scheme.clone();
     let upstream = site.upstream.clone();
     let upstream_addr = format!("{}://{}", upstream_scheme, upstream);
 
     if site.enable_websockets && upgrade_intent.is_upgrade_shaped() {
+        if upgrade_intent.h1_upgrade_claimable() {
+            return claim_h1_upgrade(
+                &state,
+                remote_addr,
+                &client_ip,
+                &host_owned,
+                &method,
+                &path,
+                &upstream,
+                &upstream_addr,
+                start,
+                &site,
+                req,
+                &upgrade_intent,
+            )
+            .await;
+        }
+
         let status = upgrade_intent.refusal_status();
         if state
             .ws_refusal_coalescer
@@ -242,6 +264,147 @@ async fn proxy_handler(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn claim_h1_upgrade(
+    state: &Arc<ProxyState>,
+    remote_addr: SocketAddr,
+    client_ip: &str,
+    host_owned: &str,
+    method: &axum::http::Method,
+    path: &str,
+    upstream: &str,
+    upstream_addr: &str,
+    start: Instant,
+    site: &crate::config::dynamic_config::SiteConfig,
+    mut req: Request<Body>,
+    intent: &UpgradeIntent,
+) -> Response {
+    let connect_timeout = Duration::from_secs(site.upstream_connect_timeout_secs);
+    let request_timeout = Duration::from_secs(site.upstream_request_timeout_secs);
+
+    let client_upgrade = hyper::upgrade::on(&mut req);
+    let splices = req
+        .extensions()
+        .get::<StdArc<SpliceTracker>>()
+        .cloned();
+
+    inject_proxy_headers(req.headers_mut(), remote_addr);
+    remove_hop_by_hop(req.headers_mut());
+
+    let upstream_uri = match build_upstream_uri(&site.upstream_scheme, &site.upstream, req.uri()) {
+        Ok(uri) => uri,
+        Err(()) => {
+            log_upstream_error!(host_owned, upstream_addr, "malformed upstream URI");
+            let duration_ms = start.elapsed().as_millis() as u64;
+            log_request!(client_ip, host_owned, method, path, 502u16, upstream, duration_ms);
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+    };
+
+    let mut upstream_req =
+        match build_upstream_request(req, &upstream_uri) {
+            Ok(r) => r,
+            Err(e) => {
+                warn!(error = %e, "failed to build upstream upgrade request");
+                log_upstream_error!(host_owned, upstream_addr, &format!("{}", e));
+                let duration_ms = start.elapsed().as_millis() as u64;
+                log_request!(client_ip, host_owned, method, path, 502u16, upstream, duration_ms);
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
+        };
+    if let Some(token) = intent.upgrade_token.as_deref() {
+        upgrade_h1::reinject_upgrade_headers(&mut upstream_req, token);
+    }
+
+    let result = upgrade_h1::negotiate_h1_upgrade(
+        &site.upstream_scheme,
+        &site.upstream,
+        upstream_req,
+        state.client_tls_config.clone(),
+        connect_timeout,
+        request_timeout,
+    )
+    .await;
+
+    match result {
+        Ok(UpgradeHandshake::Switched {
+            response_parts,
+            upstream_upgrade,
+        }) => {
+            let duration_ms = start.elapsed().as_millis() as u64;
+            log_request!(client_ip, host_owned, method, path, 101u16, upstream, duration_ms);
+            let guard = splices.map(|tracker| tracker.register());
+            let upstream_label = site.upstream.clone();
+            let client_ip_owned = client_ip.to_string();
+            let host_label = host_owned.to_string();
+            tokio::spawn(async move {
+                let _guard = guard;
+                match (client_upgrade.await, upstream_upgrade.await) {
+                    (Ok(client_stream), Ok(upstream_stream)) => {
+                        match upgrade_h1::splice_upgraded_streams(client_stream, upstream_stream).await {
+                            Ok((to_upstream, to_client)) => {
+                                info!(
+                                    upstream = %upstream_label,
+                                    bytes_to_upstream = to_upstream,
+                                    bytes_to_client = to_client,
+                                    "upgraded connection splice closed cleanly"
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    upstream = %upstream_label,
+                                    client_ip = %client_ip_owned,
+                                    host = %host_label,
+                                    error = %e,
+                                    "upgraded connection splice ended with error; both ends closed"
+                                );
+                            }
+                        }
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        warn!(
+                            upstream = %upstream_label,
+                            client_ip = %client_ip_owned,
+                            host = %host_label,
+                            error = %e,
+                            "upgraded connection handshake failed; upstream disconnected"
+                        );
+                        log_upstream_error!(&host_label, &upstream_label, "upgrade handshake failed");
+                    }
+                }
+            });
+            Response::from_parts(
+                upgrade_h1::apply_101_head_relay(response_parts),
+                Body::empty(),
+            )
+        }
+        Ok(UpgradeHandshake::Forward { response }) => {
+            let (mut parts, body) = response.into_parts();
+            let status = parts.status.as_u16();
+            remove_hop_by_hop(&mut parts.headers);
+            parts.headers.remove("server");
+            let duration_ms = start.elapsed().as_millis() as u64;
+            log_request!(client_ip, host_owned, method, path, status, upstream, duration_ms);
+            Response::from_parts(parts, Body::new(body))
+        }
+        Err(failure) => {
+            let duration_ms = start.elapsed().as_millis() as u64;
+            let timeout = failure.is_timeout();
+            log_upstream_error!(host_owned, upstream_addr, failure.error_description());
+            if timeout {
+                log_request!(client_ip, host_owned, method, path, 504u16, upstream, duration_ms);
+                return ProxyError::UpstreamTimeout.into_response();
+            }
+            log_request!(client_ip, host_owned, method, path, 502u16, upstream, duration_ms);
+            ProxyError::BadGateway {
+                host: host_owned.to_string(),
+                upstream: upstream_addr.to_string(),
+            }
+            .into_response()
+        }
+    }
+}
+
 fn build_upstream_uri(scheme: &str, upstream: &str, original_uri: &Uri) -> Result<Uri, ()> {
     let path = original_uri.path();
     let query = original_uri
@@ -306,21 +469,15 @@ pub fn create_http_client() -> Client<HttpConnector, Body> {
         .build(connector)
 }
 
-pub fn create_https_client() -> anyhow::Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>> {
+pub fn create_https_client(
+    client_tls_config: StdArc<rustls::ClientConfig>,
+) -> anyhow::Result<Client<hyper_rustls::HttpsConnector<HttpConnector>, Body>> {
     let mut http_connector = HttpConnector::new();
     http_connector.set_connect_timeout(Some(Duration::from_secs(CONNECT_TIMEOUT_CEILING_SECS)));
     http_connector.enforce_http(false);
 
-    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .context("failed to set client TLS protocol versions")?
-        .with_root_certificates(root_certs())
-        .with_no_client_auth();
-
     let https_connector = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls_config)
+        .with_tls_config((*client_tls_config).clone())
         .https_or_http()
         .enable_http1()
         .wrap_connector(http_connector);
@@ -329,6 +486,17 @@ pub fn create_https_client() -> anyhow::Result<Client<hyper_rustls::HttpsConnect
         .pool_idle_timeout(Duration::from_secs(90))
         .pool_max_idle_per_host(POOL_MAX_IDLE_PER_HOST)
         .build(https_connector))
+}
+
+pub fn create_client_tls_config() -> anyhow::Result<StdArc<rustls::ClientConfig>> {
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .context("failed to set client TLS protocol versions")?
+        .with_root_certificates(root_certs())
+        .with_no_client_auth();
+    Ok(StdArc::new(tls_config))
 }
 
 fn root_certs() -> rustls::RootCertStore {
@@ -385,7 +553,11 @@ mod tests {
                 },
             ))),
             http_client: create_http_client(),
-            https_client: create_https_client().expect("failed to build HTTPS client"),
+            https_client: create_https_client(
+                create_client_tls_config().expect("failed to build client TLS config"),
+            )
+            .expect("failed to build HTTPS client"),
+            client_tls_config: create_client_tls_config().expect("failed to build client TLS config"),
             ws_refusal_coalescer: upgrade::RefusalWarnCoalescer::default(),
         })
     }
@@ -469,7 +641,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn upgrade_request_refused_with_501_when_websockets_enabled() {
+    async fn upgrade_request_claimed_when_websockets_enabled_reaches_dead_upstream_502() {
         let state = make_proxy_state(vec![make_upgrade_site(true)]);
         let req = upgrade_request(
             "GET",
@@ -477,7 +649,7 @@ mod tests {
             &[("connection", "upgrade"), ("upgrade", "websocket")],
         );
         let resp = proxy_router(state).oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[tokio::test]
@@ -540,7 +712,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn consecutive_upgrade_refusals_all_served_without_hang() {
+    async fn consecutive_h1_upgrade_claims_to_dead_upstream_all_answered_without_hang() {
         let state = make_proxy_state(vec![make_upgrade_site(true)]);
         let router = proxy_router(state);
         for _ in 0..3 {
@@ -550,8 +722,102 @@ mod tests {
                 &[("connection", "upgrade"), ("upgrade", "websocket")],
             );
             let resp = router.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
         }
+    }
+
+    async fn spawn_head_upstream(
+        listener: tokio::net::TcpListener,
+        response: &'static [u8],
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let mut head = Vec::new();
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                head.extend_from_slice(&buf[..n]);
+                if head.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            assert!(String::from_utf8_lossy(&head).contains("upgrade: websocket"));
+            assert!(String::from_utf8_lossy(&head).contains("host: example.com"));
+            stream.write_all(response).await.unwrap();
+            stream.flush().await.unwrap();
+        })
+    }
+
+    #[tokio::test]
+    async fn toggle_on_upgrade_to_live_upstream_relays_101_head() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream_task = spawn_head_upstream(
+            listener,
+            b"HTTP/1.1 101 Switching Protocols\r\nserver: gitea\r\n\
+              upgrade: websocket\r\nconnection: Upgrade\r\n\
+              sec-websocket-accept: HSmrc0sMlYUkAGmm5OPpG2HaGWk=\r\n\r\n",
+        )
+        .await;
+        let state = make_proxy_state(vec![SiteConfig {
+            host: "example.com".to_string(),
+            upstream: format!("127.0.0.1:{}", port),
+            enable_websockets: true,
+            upstream_connect_timeout_secs: 5,
+            ..Default::default()
+        }]);
+        let req = upgrade_request(
+            "GET",
+            "/-/ws",
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+        );
+        let resp = proxy_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+        assert_eq!(
+            resp.headers().get("sec-websocket-accept").unwrap(),
+            "HSmrc0sMlYUkAGmm5OPpG2HaGWk="
+        );
+        assert_eq!(resp.headers().get("upgrade").unwrap(), "websocket");
+        assert_eq!(resp.headers().get("connection").unwrap(), "Upgrade");
+        assert!(resp.headers().get("server").is_none());
+        drop(resp);
+        upstream_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn toggle_on_upgrade_non_101_forwarded_with_hop_by_hop_cleaned() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream_task = spawn_head_upstream(
+            listener,
+            b"HTTP/1.1 426 Upgrade Required\r\nserver: gitea\r\n\
+              connection: keep-alive\r\nkeep-alive: timeout=5\r\nx-reason: plain\r\n\
+              transfer-encoding: chunked\r\n\r\n",
+        )
+        .await;
+
+        let state = make_proxy_state(vec![SiteConfig {
+            host: "example.com".to_string(),
+            upstream: format!("127.0.0.1:{}", port),
+            enable_websockets: true,
+            upstream_connect_timeout_secs: 5,
+            ..Default::default()
+        }]);
+        let req = upgrade_request(
+            "GET",
+            "/-/ws",
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+        );
+        let resp = proxy_router(state).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), 426);
+        assert!(resp.headers().get("connection").is_none());
+        assert!(resp.headers().get("keep-alive").is_none());
+        assert!(resp.headers().get("transfer-encoding").is_none());
+        assert_eq!(resp.headers().get("x-reason").unwrap(), "plain");
+        assert!(resp.headers().get("server").is_none());
+        drop(resp);
+        upstream_task.await.unwrap();
     }
 
     #[test]

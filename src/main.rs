@@ -15,7 +15,7 @@ use reverse_proxy::config::ConfigReloadHandle;
 use reverse_proxy::config::DynamicConfig;
 use reverse_proxy::health;
 use reverse_proxy::logging;
-use reverse_proxy::proxy::{build_router, create_http_client, create_https_client, ProxyState};
+use reverse_proxy::proxy::{build_router, create_client_tls_config, create_http_client, ProxyState};
 use reverse_proxy::rate_limit::{start_eviction_task, RateLimiter};
 use reverse_proxy::server::{
     drain_in_flight, serve_https_listener, ConnectionSemaphore, InFlightCounter,
@@ -81,12 +81,16 @@ async fn run_server(loaded_config: cli::LoadedConfig, config_path: &str) -> Resu
     let rate_limiter = Arc::new(RateLimiter::new(config_arc.clone()));
 
     let http_client = create_http_client();
-    let https_client = create_https_client().context("failed to build HTTPS client")?;
+    let client_tls_config =
+        create_client_tls_config().context("failed to build TLS client config")?;
+    let https_client = reverse_proxy::proxy::create_https_client(client_tls_config.clone())
+        .context("failed to build HTTPS client")?;
 
     let proxy_state = Arc::new(ProxyState {
         config: config_arc.clone(),
         http_client,
         https_client,
+        client_tls_config,
         ws_refusal_coalescer: reverse_proxy::proxy::RefusalWarnCoalescer::default(),
     });
 

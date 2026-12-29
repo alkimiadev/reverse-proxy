@@ -1,7 +1,7 @@
 ---
 id: proxy/ws-h1-upgrade-core
 name: Option A h1 upgrade passthrough — dedicated upstream connection, 101 handshake, bidirectional splice
-status: pending
+status: completed
 depends_on: [proxy/ws-toggle-refusal]
 scope: moderate
 risk: medium
@@ -90,6 +90,99 @@ extended-CONNECT path is `proxy/h2-extended-connect-websockets`.
 
 > To be filled by implementation agent
 
+- **Where the upgrade branch lives**: `proxy_handler` (`src/proxy/handler.rs`)
+  keeps the detection point from the toggle task and branches to a new
+  `claim_h1_upgrade()` only when `enable_websockets` is on AND
+  `UpgradeIntent::h1_upgrade_claimable()` (=`wants_upgrade` && !`extended_connect`
+  && the pre-strip `Upgrade` header value was captured). New module
+  `src/proxy/upgrade_h1.rs` holds the dedicated-connection plumbing:
+  `negotiate_h1_upgrade()` (DNS → `TcpStream` under `connect_timeout` → optional
+  tokio-rustls client TLS under `connect_timeout` →
+  `hyper::client::conn::http1::handshake` → `send_request` under
+  `request_timeout`), `reinject_upgrade_headers()`, `apply_101_head_relay()`
+  and `splice_upgraded_streams()`. Ordinary requests keep the pooled-client
+  path byte-identical.
+- **Permit lifetime**: hyper 1.13's `UpgradeableConnection` (server side,
+  `serve_connection_with_upgrades`) returns `Ready` as soon as the 101 is
+  dispatched and the upgraded IO is handed off — without restructuring, the
+  connection task (which holds the semaphore permit + `InFlightGuard` in
+  `src/server.rs`) would drop the permit right after the handshake while the
+  splice lives. Restructured with a per-connection `SpliceTracker`
+  (`src/server.rs`, watch-channel-based): the handler registers synchronously
+  before returning the 101 (moving a `SpliceGuard` into the splice task); the
+  connection task, after the `select!` (serve vs idle watchdog), awaits
+  `SpliceTracker::wait_until_idle()` so permit + in-flight guard are held for
+  the entire splice lifetime. The tracker guard also bumps the connection's
+  `IdleState.in_flight`, which keeps the idle watchdog from firing while a
+  splice is alive (closing the pre-handoff race). The h2 branch creates no
+  tracker.
+- **Hyper 1.13 specifics (important for the h2 task)**:
+  - The *client*-side `Connection` future returned bare by
+    `client::conn::http1::handshake` calls `pending.manual()` on
+    `Dispatched::Upgrade` — the upgraded IO is **not** handed off; you must use
+    `conn.with_upgrades()` (requires `T: Send + 'static`) and poll it:
+    `UpgradeableConnection` fulfills the pending and yields the `Upgraded` IO
+    to `hyper::upgrade::on(&mut response)`.
+  - Server side: `hyper::upgrade::on(&mut request)` consumed *from inside the
+    axum handler* before returning the 101 works through the tower layers —
+    hyper inserts the `OnUpgrade` extension into the request extensions at
+    parse time (`Wants::UPGRADE`), the dispatcher fulfills it after the 101 is
+    written; on any non-101 answer it cancels cleanly (no keep-alive impact).
+  - Any 101 response head is treated as `is_last`; hyper does not rewrite or
+    strip the relayed `Connection`/`Upgrade`/`Sec-WebSocket-Accept` headers,
+    so upstream 101 heads cross verbatim (we still remove `server` per the W8
+    policy).
+  - There is no `hyper::rt::ReadWrite` trait — the two connect schemes use
+    separate typed branches into a generic `establish_upstream_connection()`.
+- **Body limit verified naturally bypassed**: body-limit/`Limited` only acts
+  when a body is pumped; the upgrade path never pumps the (empty) request body
+  and the post-101 splice has no body wrapper at all.
+- **HTTPS upstream**: reuses a single `rustls::ClientConfig`
+  (`create_client_tls_config()`, also feeding `create_https_client`), stored on
+  `ProxyState` so native root certs are loaded once; per-connection
+  `TlsConnector` with `ServerName` from upstream host (bracketed-IPv6 aware).
+
 ## Summary
 
 > To be filled on completion
+
+- Implemented Option A h1 upgrade passthrough: `UpgradeIntent` captures the
+  pre-strip `Upgrade` token (`upgrade_token`, `h1_upgrade_claimable()`); new
+  `src/proxy/upgrade_h1.rs` (dedicated upstream connection, header re-injection,
+  101 head relay, `tokio::io::copy_bidirectional` splice, failure taxonomy);
+  `claim_h1_upgrade()` in `src/proxy/handler.rs` wired into the
+  `enable_websockets` branch (dead-upstream → 502, timeouts → 504, non-101 →
+  forwarded with hop-by-hop cleaning and `server` stripped, 101 → relayed
+  verbatim + splice + REQUEST log with status 101). `src/server.rs` gained the
+  `SpliceTracker` permit-lifetime wiring (tracker inserted into requests via
+  `ConnectInfoService`, connection task waits for splice completion before
+  dropping the permit + in-flight guard; idle watchdog blocked while splices
+  live). `ProxyState` gained the shared `client_tls_config`. H2
+  extended-CONNECT and plain CONNECT keep the toggle-task refusals (501/405).
+  No new dependencies (Cargo.toml/Cargo.lock untouched).
+- **Test evidence**: `cargo test` → 369 lib (baseline 348, +21) + 73
+  integration (baseline 72, +1), plus doc-tests. New tests: unit —
+  `upgrade_h1::*` (dead-port connect failure, connect-timeout classification,
+  live-upstream 101 `Switched` with `Sec-WebSocket-Accept` relayed verbatim and
+  `server` still present, live-upstream non-101 `Forward`, reinject header
+  tests, `apply_101_head_relay`, `upstream_host_part` incl. bracketed IPv6,
+  failure classification), `server::tests::splice_tracker_*` (4 tests: counts,
+  immediate idle wait, blocked wait unblocked by guard drop, watchdog can't
+  fire while guard held); integration-level oneshot —
+  `upgrade_request_claimed_when_websockets_enabled_reaches_dead_upstream_502`,
+  `toggle_on_upgrade_to_live_upstream_relays_101_head` (relay + `server`
+  removal), `toggle_on_upgrade_non_101_forwarded_with_hop_by_hop_cleaned`,
+  `consecutive_h1_upgrade_claims_to_dead_upstream_all_answered_without_hang`;
+  full end-to-end over real TLS in `server::tests` —
+  `h1_upgrade_e2e_replies_101_and_splices_bidirectionally` (101 + verbatim
+  headers + no `server` header, bidirectional byte echo through the splice,
+  upstream asserts rewritten `host`/re-injected `upgrade`/`connection` +
+  injected `x-real-ip`, client drop → upstream closes →
+  **connection semaphore permit observed released**) and
+  `h1_upgrade_e2e_dead_upstream_answers_502_and_closes_client` (502 head +
+  permit released); integration — `upgrade_claim_path_response_carries_hsts`
+  (502 carries HSTS) + `upgrade_refusal_response_carries_hsts` (h2
+  extended-CONNECT still 501, HSTS intact) and
+  `test_proxy_claims_upgrade_when_websockets_enabled_and_forwards_non_101_with_upgrade_headers`
+  (re-injected headers reach a real axum upstream: `connection=true|upgrade=true`).
+- `cargo clippy --all-targets` clean; `cargo build --release` succeeds.

@@ -11,16 +11,21 @@ pub const REFUSED_UPGRADE_WARN_WINDOW: Duration = Duration::from_secs(60);
 
 const COALESCING_MAP_MAX_ENTRIES: usize = 4096;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpgradeIntent {
     pub wants_upgrade: bool,
     pub is_connect: bool,
     pub extended_connect: bool,
+    pub upgrade_token: Option<String>,
 }
 
 impl UpgradeIntent {
     pub fn is_upgrade_shaped(&self) -> bool {
         self.wants_upgrade || self.is_connect || self.extended_connect
+    }
+
+    pub fn h1_upgrade_claimable(&self) -> bool {
+        self.wants_upgrade && !self.extended_connect && self.upgrade_token.is_some()
     }
 
     pub fn refusal_status(&self) -> StatusCode {
@@ -42,10 +47,15 @@ pub fn detect_upgrade_intent(method: &Method, headers: &HeaderMap) -> UpgradeInt
     let has_upgrade_header = headers.contains_key(axum::http::header::UPGRADE);
     let wants_upgrade = connection_has_upgrade && has_upgrade_header;
     let is_connect = method == Method::CONNECT;
+    let upgrade_token = headers
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.to_string());
     UpgradeIntent {
         wants_upgrade,
         is_connect,
         extended_connect: false,
+        upgrade_token,
     }
 }
 
@@ -214,6 +224,7 @@ mod tests {
             wants_upgrade: false,
             is_connect: true,
             extended_connect: true,
+            upgrade_token: None,
         };
         assert!(intent.is_upgrade_shaped());
         assert_eq!(intent.refusal_status(), StatusCode::NOT_IMPLEMENTED);
@@ -240,6 +251,7 @@ mod tests {
             wants_upgrade: false,
             is_connect: true,
             extended_connect: true,
+            upgrade_token: None,
         });
         assert_eq!(resp.status(), StatusCode::NOT_IMPLEMENTED);
     }
@@ -259,6 +271,17 @@ mod tests {
         let resp = refuse_upgrade(intent_for("CONNECT", &[]));
         let body = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
         assert_eq!(&body[..], b"Method Not Allowed");
+    }
+
+    #[tokio::test]
+    async fn h1_upgrade_claimable_requires_upgrade_token() {
+        let intent = intent_for(
+            "GET",
+            &[("connection", "upgrade"), ("upgrade", "websocket")],
+        );
+        assert!(intent.h1_upgrade_claimable());
+        let intent = intent_for("GET", &[("connection", "upgrade")]);
+        assert!(!intent.h1_upgrade_claimable());
     }
 
     #[test]
